@@ -40,10 +40,16 @@ def fold_status_rows(runs):
 
 
 def main(args):
+    hint = (f'wandb is not installed in this python ({sys.executable}): '
+            'run "module load conda && conda activate retfound_new" first, or set ADML_PYTHON')
     try:
         import wandb
     except ImportError:
-        print('wandb is not installed in this python', file=sys.stderr)
+        print(hint, file=sys.stderr)
+        return 2
+    if not hasattr(wandb, 'Api'):
+        # without the package, the repo's wandb/ folder of run logs is imported as an empty namespace "wandb"
+        print(f'{hint} (imported {list(getattr(wandb, "__path__", []))} instead)', file=sys.stderr)
         return 2
     path = f'{args.entity}/{args.project}' if args.entity else args.project
     try:

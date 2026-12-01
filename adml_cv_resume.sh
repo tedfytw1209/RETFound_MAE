@@ -19,7 +19,7 @@ cv_resume_init() { # <task> [extra trainer args...]: the wandb name is the task,
     fi
     regex="^$(printf '%s' "$name" | sed 's/[][\.*^$()+?{}|]/\\&/g')\$"
     err=$(mktemp)
-    if rows=$(${CV_STATUS_CMD:-python adml_dl_wandb_status.py} --project OCTAD_Relatives --regex="$regex" \
+    if rows=$(${CV_STATUS_CMD:-${ADML_PYTHON:-python} adml_dl_wandb_status.py} --project OCTAD_Relatives --regex="$regex" \
             ${WANDB_ENTITY:+--entity "$WANDB_ENTITY"} 2>"$err"); then
         CV_DONE_FOLDS=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '$1 == n && $3 == "finished" { printf "%s ", $2 }')
         echo "[cv-resume] $name: finished folds in wandb: ${CV_DONE_FOLDS:-none}"

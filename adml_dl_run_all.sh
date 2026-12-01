@@ -69,7 +69,10 @@ RERUN_DONE=${RERUN_DONE:-0}
 WANDB_CHECK=${WANDB_CHECK:-1}
 WANDB_ENTITY=${WANDB_ENTITY:-}
 WANDB_PROJECT=${WANDB_PROJECT:-OCTAD_Relatives}
-WANDB_STATUS_CMD=${WANDB_STATUS_CMD:-"python adml_dl_wandb_status.py"}
+# the python with wandb (the retfound_new env): activate it first, or e.g.
+# ADML_PYTHON=/blue/ruogu.fang/tienyuchang/.conda/envs/retfound_new/bin/python bash adml_dl_run_all.sh
+ADML_PYTHON=${ADML_PYTHON:-python}
+WANDB_STATUS_CMD=${WANDB_STATUS_CMD:-"$ADML_PYTHON adml_dl_wandb_status.py"}
 CHECK_DATA=${CHECK_DATA:-1}
 SACCT_DAYS=${SACCT_DAYS:-120}
 REF_FILE=${REF_FILE-adml_dl_rerun_ref.sh}
@@ -164,7 +167,8 @@ if [ "$WANDB_CHECK" = "1" ]; then
         WB_OK=1
     else
         echo "[adml_dl_run_all] wandb ($WANDB_PROJECT) cannot be read: $(head -n 1 "$WB_ERR")" >&2
-        echo "  the runs are checked by their wandb name: fix it (wandb login, WANDB_ENTITY=...), or WANDB_CHECK=0 to" \
+        echo "  the runs are checked by their wandb name: fix it (module load conda && conda activate retfound_new;" \
+             "or ADML_PYTHON=<env python>; wandb login; WANDB_ENTITY=...), or WANDB_CHECK=0 to" \
              "decide from the result folders instead" >&2
         rm -f "$WB_ERR"
         exit 1
