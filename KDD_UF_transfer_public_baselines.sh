@@ -22,6 +22,8 @@
 #   AMD  UF AMD -> OCTDL AMD
 #   ERM  UF ERM -> OCTDL ERM
 # RETFound cells are already done -> commented out with #. Uncomment to rerun.
+# Multi-seed version (the UF checkpoints of one seed, all four baselines + SAIL + sail-enc):
+#   bash multiseed_run_all.sh <SEED> transfer
 # ─────────────────────────────────────────────────────────────────────────────
 
 RESULTS_DIR=/orange/ruogu.fang/tienyuchang/RETfound_results

@@ -22,6 +22,8 @@
 #   AMD  UF AMD -> OCTDL AMD
 #   ERM  UF ERM -> OCTDL ERM
 # SMP(fuse,WS) DME cells are already done -> commented out with #. Uncomment to rerun.
+# Multi-seed version (the UF checkpoints of one seed, all four baselines + SAIL + sail-enc):
+#   bash multiseed_run_all.sh <SEED> transfer
 #
 # Note: finetune_retfound_OCTDL_eval.sh / finetune_retfound_Celldata_eval.sh
 # ignore the passed XAI arg and always loop hirescam/gradcamv2/gradcam++

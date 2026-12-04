@@ -24,6 +24,8 @@ STUDY=${1:-"OCTDL_DME"}    # task label, used for --task / output dir naming
 STUDY_NAME=${2:-"DME_all"} # full test-split CSV base filename (no .csv), e.g. DME_all, AMD_all
 
 # bash run_xai_layermap_multirun_octdl_testset.sh OCTDL_DME DME_all
+# Multi-seed version (lesion alignment: the OCTDL-trained baselines + SAIL fuse of one seed, one job per model,
+# --task OCTDL_DME-seed<k>):  bash multiseed_run_all.sh <SEED> lesion
 # ============================================================================
 # Baselines (evaluated on the full OCTDL test split)
 bash run_xai_layermap_bs_octdl_testset.sh "$STUDY" "$STUDY_NAME" RETFound_mae RETFound_mae_natureOCT /orange/ruogu.fang/tienyuchang/RETfound_results/${STUDY_NAME}-OCTDL-all-RETFound_mae_natureOCT-OCT-bs16ep50lr5e-4optadamw-defaulteval--/checkpoint-best.pth 224 dec weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 encoder -1 conv

@@ -69,8 +69,9 @@ def test_summarize_mean_std():
 from util.multiseed import is_finished, status_rows
 
 
-def _wb(name, state='finished', created='2026-10-01', test_auc=0.9, resume=None, xai=None, **summary):
-    config = {} if resume is None else {'resume': resume, 'xai': xai}
+def _wb(name, state='finished', created='2026-10-01', test_auc=0.9, resume=None, xai=None, data_path='/d/uf.csv',
+        **summary):
+    config = {} if resume is None else {'resume': resume, 'xai': xai, 'data_path': data_path}
     summary = ({'test_roc_auc': test_auc} if test_auc is not None else {}) | summary
     return SimpleNamespace(name=name, state=state, created_at=created, config=config, summary=summary)
 
@@ -97,9 +98,16 @@ def test_status_rows_a_later_crash_does_not_undo_a_finished_run():
     assert rows == {'A---s1952/': 'finished'}
 
 
-def test_status_rows_eval_keys_by_checkpoint_and_xai_method():
+def test_status_rows_eval_keys_by_checkpoint_xai_method_and_data():
     ckpt = '/r/DME-s1952/checkpoint-best.pth'
     rows = status_rows([_wb('n1', resume=ckpt, xai='hirescam'), _wb('n2', 'crashed', resume=ckpt, xai='gradcamv2'),
                         _wb('n3', resume='/r/DME-s5235/checkpoint-best.pth', xai='hirescam')], 'eval')
-    assert rows == {f'{ckpt}|hirescam': 'finished', f'{ckpt}|gradcamv2': 'crashed',
-                    '/r/DME-s5235/checkpoint-best.pth|hirescam': 'finished'}
+    assert rows == {f'{ckpt}|hirescam|/d/uf.csv': 'finished', f'{ckpt}|gradcamv2|/d/uf.csv': 'crashed',
+                    '/r/DME-s5235/checkpoint-best.pth|hirescam|/d/uf.csv': 'finished'}
+
+
+def test_status_rows_a_transfer_eval_does_not_count_for_the_in_domain_eval_of_the_same_checkpoint():
+    ckpt = '/r/DME-s1952/checkpoint-best.pth'
+    rows = status_rows([_wb('n1', resume=ckpt, xai='hirescam', data_path='/d/OCTDL/DME_all.csv'),
+                        _wb('n2', 'crashed', resume=ckpt, xai='hirescam')], 'eval')
+    assert rows == {f'{ckpt}|hirescam|/d/OCTDL/DME_all.csv': 'finished', f'{ckpt}|hirescam|/d/uf.csv': 'crashed'}

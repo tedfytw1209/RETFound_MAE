@@ -92,14 +92,16 @@ def status_rows(runs, kind):
     """key -> 'finished' | state of the newest run, for multiseed_run_all.sh's resume check.
 
     kind='train': key is the run name (= args.task, which names the output dir too)
-    kind='eval':  key is '<resume checkpoint>|<xai method>': the eval run names are rebuilt from many arguments, but the
-                  checkpoint and the method are recorded in the config exactly as they were passed
+    kind='eval':  key is '<resume checkpoint>|<xai method>|<data_path>': the eval run names are rebuilt from many
+                  arguments, but these are recorded in the config exactly as they were passed. data_path tells apart
+                  the evaluations of one checkpoint on different data (its own UF test split vs a public transfer target)
     A run that finished once stays finished; one that reached state 'finished' without any test_* metric is reported
     as 'no_test_metrics', because there is nothing in it to aggregate.
     """
     newest, finished = {}, set()
     for run in runs:
-        key = run.name if kind == 'train' else f"{run.config.get('resume', '')}|{run.config.get('xai', '')}"
+        key = run.name if kind == 'train' else '|'.join(
+            str(run.config.get(k, '')) for k in ('resume', 'xai', 'data_path'))
         if is_finished(run):
             finished.add(key)
         if key not in newest or run.created_at > newest[key].created_at:

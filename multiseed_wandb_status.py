@@ -4,7 +4,7 @@
   python multiseed_wandb_status.py --project RETFound_MAE_XAI_Evaluation --kind eval --regex='-s1952$'
 
 status is 'finished' (finished with test_* metrics) or the state of the newest run (crashed, failed, killed, running).
-kind=train keys by run name, kind=eval by '<resume checkpoint>|<xai>' (see util/multiseed.py status_rows).
+kind=train keys by run name, kind=eval by '<resume checkpoint>|<xai>|<data_path>' (see util/multiseed.py status_rows).
 Exit code 2 (message on stderr) when wandb is missing or the query fails: the caller then falls back to SLURM state.
 """
 import argparse

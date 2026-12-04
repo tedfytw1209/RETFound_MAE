@@ -191,14 +191,15 @@ def _names(res):
 def test_run_all_train_submits_every_job_with_the_seed():
     res = run_all('1952', 'train')
     cmds = _cmds(res)
-    # 4 UF datasets x (4 baselines + SAIL + sail-enc) + OCTDL and CellData x 4 baselines
-    assert res.returncode == 0 and len(cmds) == 4 * 6 + 2 * 4
+    # 4 UF datasets x (4 baselines + SAIL + sail-enc) + OCTDL and CellData x 4 baselines + OCTDL SAIL (lesion stage)
+    assert res.returncode == 0 and len(cmds) == 4 * 6 + 2 * 4 + 1
     assert all(c.startswith('sbatch [SEED=1952 MODE=split] ') for c in cmds)
     assert not any('baseline_multirun_XAI_model_train.sh' in c for c in cmds)  # one job per model, no driver
     assert sum('irb2024v5_full2.sh' in c for c in cmds) == 4 * 4
     assert sum('irb2024v5_smp_full.sh' in c for c in cmds) == 4 + 4  # SAIL + sail-enc per UF dataset
     assert sum('finetune_retfound_OCTDL.sh DME_all' in c for c in cmds) == 4
     assert sum('finetune_retfound_Celldata.sh DME_all' in c for c in cmds) == 4
+    assert sum('finetune_retfound_OCTDL_smp.sh DME_all SMP ' in c for c in cmds) == 1
     for model in ('timm_efficientnet-b4', 'resnet-50', 'vit-base-patch16-224', 'RETFound_mae'):
         assert sum(f' DME_binary_all_split {model} ' in c for c in cmds) == 1  # the models the driver would have submitted
     assert any(c.endswith('DME_binary_all_split timm_efficientnet-b4 timm_efficientnet-b4 5e-4 2 0.05 default OCT 0') for c in cmds)
@@ -211,10 +212,11 @@ def test_run_all_passes_seed_mode_through():
 
 def test_run_all_job_names_are_unique_and_encode_mode_seed_and_kind():
     names = _names(run_all('1952', 'train'))
-    assert len(names) == len(set(names)) == 32
+    assert len(names) == len(set(names)) == 33
     assert 'ms-split-1952-tr-base-DME_binary_all_split-resnet-50' in names
     assert 'ms-split-1952-tr-sail-AMD_all_split' in names and 'ms-split-1952-tr-enc-ERM_all_split' in names
     assert 'ms-train-1952-tr-OCTDL-DME_all-vit-base-patch16-224' in names  # public data always varies the training seed
+    assert 'ms-train-1952-tr-OCTDL-DME_all-sail' in names
     # a UF split-mode run and a UF train-mode run of the same seed must not be mistaken for each other
     def uf(ns):
         return {n for n in ns if '-OCTDL-' not in n and '-Celldata-' not in n}
@@ -255,8 +257,8 @@ def test_run_all_dry_run_lists_every_job_and_submits_nothing():
     res = run_all('1952', 'train', DRY_RUN='1')
     jobs = [l for l in res.stdout.splitlines() if l.startswith('SEED=1952 SEED_MODE=split sbatch --job-name=ms-')]
     assert res.returncode == 0 and 'CMD ' not in res.stdout  # nothing was handed to sbatch
-    assert len(jobs) == 32
-    assert '32 submitted (dry run) (0 of them rerun' in res.stdout and '0 already done, 0 already queued, 0 not ready' in res.stdout
+    assert len(jobs) == 33
+    assert '33 submitted (dry run) (0 of them rerun' in res.stdout and '0 already done, 0 already queued/running, 0 not ready' in res.stdout
 
 
 ENC_ARGS = ('enc', 'weighted_sum', '0.5', 'decoder_to_encoder', '0', 'pre', '-1', '-1', 'conv', 'scalar')
@@ -280,7 +282,7 @@ def test_sail_enc_tmp_train_submits_only_sail_enc():
 
 def test_run_all_only_sail_enc_matches_tmp_script():
     assert _cmds(run_all('1952', 'train', ONLY='sail-enc')) == _cmds(run_tmp('1952', 'train'))
-    assert len(_cmds(run_all('1952', 'train'))) == 32  # default still runs everything
+    assert len(_cmds(run_all('1952', 'train'))) == 33  # default still runs everything
 
 
 def test_sail_enc_eval_resumes_the_training_run_dir_and_uses_rise():
@@ -538,34 +540,45 @@ def wb_tables(job_status):
     return dict(train=train, smp=smp)
 
 
-@functools.lru_cache(maxsize=None)
-def _eval_runs():
-    """eval job name -> [(resume, xai)] exactly as the eval runs record them: run each eval command, read --resume/--xai"""
-    res = run_all('1952', 'eval', CHECK_CKPT='0', **UF1)
+def _xai_runs(res):
+    """eval job name -> [(resume, xai, data_path)] exactly as the eval runs record them: run each eval command the stage
+    submitted (with the SEED/SEED_MODE it was submitted with) and read --resume/--xai/--data_path of every python call"""
     runs = {}
     for name, cmd in zip(_names(res), _cmds(res)):
+        seed, mode = re.match(r'sbatch \[SEED=(\S*) MODE=(\S*)\] ', cmd).groups()
         _, _, _, script, *args = cmd.split()
-        runs[name] = [(re.search(r'--resume (\S+)', line).group(1), re.search(r'--xai (\S+)', line).group(1))
-                      for line in dry_run(script, *args, seed=1952) if 'main_XAI_evaluation.py' in line]
+        runs[name] = [tuple(re.search(rf'--{flag} (\S+)', line).group(1) for flag in ('resume', 'xai', 'data_path'))
+                      for line in dry_run(script, *args, seed=seed, mode=mode) if 'main_XAI_evaluation.py' in line]
     return runs
 
 
-def ev_table(job_status):
-    """{eval job: status} or {eval job: {xai: status}} -> the fake eval table keyed by checkpoint|method"""
+@functools.lru_cache(maxsize=None)
+def _eval_runs():
+    return _xai_runs(run_all('1952', 'eval', CHECK_CKPT='0', **UF1))
+
+
+@functools.lru_cache(maxsize=None)
+def _transfer_runs():
+    return _xai_runs(run_all('1952', 'transfer', CHECK_CKPT='0'))
+
+
+def ev_table(job_status, runs=None):
+    """{eval job: status} or {eval job: {xai: status}} -> the fake eval table keyed by checkpoint|method|data_path"""
+    runs = runs or {**_eval_runs(), **_transfer_runs()}
     rows = {}
     for job, status in job_status.items():
-        for resume, xai in _eval_runs()[job]:
-            rows[f'{resume}|{xai}'] = status[xai] if isinstance(status, dict) else status
+        for resume, xai, data_path in runs[job]:
+            rows[f'{resume}|{xai}|{data_path}'] = status[xai] if isinstance(status, dict) else status
     return rows
 
 
 def test_wandb_run_names_in_the_shell_match_what_the_training_scripts_produce():
     names = _train_wandb_names()
-    assert len(names) == 32 and len({n for _, n in names.values()}) == 32
+    assert len(names) == 33 and len({n for _, n in names.values()}) == 33
     res = run_all('1952', 'train', **wb_env(**wb_tables({job: 'finished' for job in names})))
-    assert res.returncode == 0 and not _names(res)  # every one of the 32 recognized as finished
-    assert res.stderr.count('[skip] already done (wandb: finished)') == 32 and 'warning' not in res.stderr
-    assert '0 submitted (0 of them rerun' in res.stdout and '32 already done' in res.stdout
+    assert res.returncode == 0 and not _names(res)  # every one of the 33 recognized as finished
+    assert res.stderr.count('[skip] already done (wandb: finished)') == 33 and 'warning' not in res.stderr
+    assert '0 submitted (0 of them rerun' in res.stdout and '33 already done' in res.stdout
 
 
 def test_wandb_eval_keys_match_the_checkpoint_and_method_the_eval_runs_record():
@@ -633,7 +646,7 @@ def test_wandb_eval_driver_with_a_missing_or_crashed_method_is_rerun_as_a_whole(
     assert job in _names(res)
     assert f'[resume] {job}: wandb run(s) not finished (gradcamv2=crashed) -> resubmitting' in res.stderr
     ev = ev_table({job: 'finished'})
-    del ev[next(k for k in ev if k.endswith('|gradcam++'))]  # that method never started: no wandb run at all
+    del ev[next(k for k in ev if k.split('|')[1] == 'gradcam++')]  # that method never started: no wandb run at all
     res = run_all('1952', 'eval', CHECK_CKPT='0', **UF1, **wb_env(ev=ev))
     assert f'[resume] {job}: wandb run(s) not finished (gradcam++=no run) -> resubmitting' in res.stderr
 
@@ -665,3 +678,139 @@ def test_wandb_cli_accepts_exactly_the_arguments_the_shell_sends(tmp_path):
         assert re.search(parsed.regex, name), name
     for name in ('DME-x-blk-1-seed0-s5235', 'A---s19520x', 'DME-x-blk-1-seed0'):
         assert not re.search(parsed.regex, name), name
+
+
+# --- public eval scripts: seed wiring of the transfer evals -------------------------------------------------------------
+PUB_EVAL = ('DME_all', 'RETFound_mae', 'RETFound_mae_natureOCT', '/r/x/checkpoint-best.pth', '2', '224', 'hirescam',
+            '224', '/m/', 'enc', 'weighted_sum', '0.5', 'decoder_to_encoder', '0', 'pre', '-1', '-1', 'encoder', '-1',
+            'conv', '--no_save_heatmaps')
+
+
+@pytest.mark.parametrize('script,csv', [('finetune_retfound_OCTDL_eval.sh', '/OCTDL/DME_all.csv'),
+                                        ('finetune_retfound_Celldata_eval.sh', '/CellData/OCT/DME_all.csv')])
+def test_public_eval_scripts_name_each_seed_apart_and_are_unchanged_without_one(script, csv):
+    orig = dry_run(script, *PUB_EVAL)
+    assert len(orig) == 3 and all(csv in c and '--seed' not in c and '--split_seed' not in c for c in orig)
+    assert all(c.rstrip().endswith('--no_save_heatmaps') for c in orig)
+    assert all('--split_seed 1952' in c and '--seed ' not in c for c in dry_run(script, *PUB_EVAL, seed=1952))
+    assert all('--seed 1952' in c for c in dry_run(script, *PUB_EVAL, seed=1952, mode='train'))
+
+
+# --- transfer stage ----------------------------------------------------------------------------------------------------
+def _train_job_of(xfer_job):
+    """ms-split-1952-xf-base-<D>-<PUB>-<model> -> ms-split-1952-tr-base-<D>-<model> (the training it evaluates)"""
+    return re.sub(r'-(OCTDL|Celldata)(?=-|$)', '', xfer_job.replace('-xf-', '-tr-'), count=1)
+
+
+def test_transfer_submits_every_uf_checkpoint_on_each_same_disease_public_split():
+    res = run_all('1952', 'transfer', CHECK_CKPT='0')
+    names, cmds = _names(res), _cmds(res)
+    # DME -> OCTDL + CellData, AMD -> OCTDL, ERM -> OCTDL; each x (4 baselines + SAIL + sail-enc); Glaucoma has none
+    assert res.returncode == 0 and len(names) == len(set(names)) == (2 + 1 + 1) * 6
+    assert '[transfer] Glaucoma_binary_all_split: no public dataset of the same disease' in res.stderr
+    assert not any('Glaucoma' in n for n in names)
+    assert all(c.startswith('sbatch [SEED=1952 MODE=split] finetune_retfound_') and c.endswith('--no_save_heatmaps')
+               for c in cmds)
+    assert sum('_Celldata_eval.sh DME_all ' in c for c in cmds) == 6
+    assert sum('_OCTDL_eval.sh DME_all ' in c for c in cmds) == 6
+    assert sum('_OCTDL_eval.sh AMD_all ' in c for c in cmds) == 6 and sum('_OCTDL_eval.sh ERM_all ' in c for c in cmds) == 6
+    assert 'ms-split-1952-xf-base-DME_binary_all_split-Celldata-timm_efficientnet-b4' in names
+    assert 'ms-split-1952-xf-sail-AMD_all_split-OCTDL' in names and 'ms-split-1952-xf-enc-ERM_all_split-OCTDL' in names
+    # KDD_UF_transfer_public_smp.sh argument order (fuse: head -1 conv + the training flags + alpha type)
+    [sail] = [c for n, c in zip(names, cmds) if n == 'ms-split-1952-xf-sail-ERM_all_split-OCTDL']
+    assert f' ERM_all SMP {SEG_CKPT} ' in sail
+    assert sail.endswith(' 2 512 hirescam 1024 /orange/ruogu.fang/tienyuchang/OCTDL_masks_multiclass_resnet50_new/ fuse '
+                         'weighted_sum 0.5 decoder_to_encoder 9 pre -2 -1 head -1 conv --seg_mask --smp_learnable_alpha '
+                         '--smp_alpha_type scalar --no_save_heatmaps')
+    [enc] = [c for n, c in zip(names, cmds) if n == 'ms-split-1952-xf-enc-DME_binary_all_split-Celldata']
+    assert enc.endswith(' 2 512 hirescam 1024 /orange/ruogu.fang/tienyuchang/CellData_masks_multiclass_resnet50_new/ enc '
+                        'weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 head -1 conv --no_save_heatmaps')
+
+
+def test_transfer_evaluates_the_checkpoint_the_uf_training_of_this_seed_writes():
+    trained = _train_wandb_names()
+    runs = _transfer_runs()
+    assert len(runs) == 24
+    for job, calls in runs.items():
+        _, run = trained[_train_job_of(job)]
+        assert len(calls) == 3 and {x for _, x, _ in calls} == {'hirescam', 'gradcamv2', 'gradcam++'}, job
+        for resume, _, data_path in calls:
+            assert resume == f'{MODEL_DIR}/{run}/checkpoint-best.pth', job
+            assert data_path.startswith(('/orange/ruogu.fang/tienyuchang/OCTDL/', '/orange/ruogu.fang/tienyuchang/CellData/'))
+    # the eval runs get the UF seed, so main_XAI_evaluation.py names each seed apart
+    res = run_all('1952', 'transfer', CHECK_CKPT='0', DATASETS='AMD_all_split')
+    [cmd] = [c for n, c in zip(_names(res), _cmds(res)) if n == 'ms-split-1952-xf-base-AMD_all_split-OCTDL-resnet-50']
+    _, _, _, script, *args = cmd.split()
+    assert all('--split_seed 1952' in line for line in dry_run(script, *args, seed=1952))
+
+
+def test_transfer_follows_seed_mode_train():
+    res = run_all('1952', 'transfer', CHECK_CKPT='0', SEED_MODE='train', DATASETS='AMD_all_split')
+    assert len(_names(res)) == 6 and all(n.startswith('ms-train-1952-xf-') for n in _names(res))
+    assert all('-seed1952/checkpoint-best.pth ' in c for c in _cmds(res))
+
+
+def test_transfer_waits_for_the_uf_training_and_only_sail_enc_with_only():
+    res = run_all('1952', 'transfer', DATASETS='AMD_all_split')
+    assert res.returncode == 0 and not _cmds(res) and res.stderr.count('[skip] training not finished') == 6
+    only = _names(run_all('1952', 'transfer', CHECK_CKPT='0', ONLY='sail-enc'))
+    assert only == ['ms-split-1952-xf-enc-DME_binary_all_split-OCTDL', 'ms-split-1952-xf-enc-DME_binary_all_split-Celldata',
+                    'ms-split-1952-xf-enc-AMD_all_split-OCTDL', 'ms-split-1952-xf-enc-ERM_all_split-OCTDL']
+
+
+def test_wandb_keeps_the_uf_eval_and_the_transfer_evals_of_one_checkpoint_apart():
+    xfer = [n for n in _transfer_runs() if '-DME_binary_all_split-' in n]
+    env = dict(CHECK_CKPT='0', DATASETS='DME_binary_all_split')
+    # every UF test-split eval finished: the transfer evals of the same checkpoints are still to do
+    res = run_all('1952', 'transfer', **env, **wb_env(ev=ev_table({j: 'finished' for j in _eval_runs()})))
+    assert sorted(_names(res)) == sorted(xfer) and '[warning: no wandb run found' not in res.stderr
+    # ... and the other way round
+    res = run_all('1952', 'eval', **env, **wb_env(ev=ev_table({j: 'finished' for j in xfer})))
+    assert sorted(_names(res)) == sorted(_eval_runs())
+    # every transfer eval finished: nothing to do; one method crashed: that job is rerun
+    done = run_all('1952', 'transfer', **env, **wb_env(ev=ev_table({j: 'finished' for j in xfer})))
+    assert not _names(done) and done.stderr.count('[skip] already done (wandb: finished)') == len(xfer) == 12
+    job = 'ms-split-1952-xf-sail-DME_binary_all_split-Celldata'
+    status = {j: 'finished' for j in xfer} | {job: {'hirescam': 'finished', 'gradcamv2': 'crashed', 'gradcam++': 'finished'}}
+    res = run_all('1952', 'transfer', **env, **wb_env(ev=ev_table(status)))
+    assert _names(res) == [job] and f'[resume] {job}: wandb run(s) not finished (gradcamv2=crashed)' in res.stderr
+
+
+# --- lesion stage ------------------------------------------------------------------------------------------------------
+def test_lesion_submits_the_octdl_models_of_this_seed_on_the_full_test_split():
+    res = run_all('1952', 'lesion', CHECK_CKPT='0', PUB_MODEL_DIR='/pub')
+    names, cmds = _names(res), _cmds(res)
+    models = ('RETFound_mae', 'resnet-50', 'vit-base-patch16-224', 'timm_efficientnet-b4', 'sail')
+    assert res.returncode == 0 and names == [f'ms-train-1952-la-OCTDL-DME_all-{m}' for m in models]
+    assert all(c.startswith('sbatch [SEED=1952 MODE=split] run_xai_layermap_bs_octdl_testset.sh OCTDL_DME-seed1952 DME_all ')
+               for c in cmds)
+    trained = _train_wandb_names()
+    for name, cmd in zip(names, cmds):
+        project, run = trained[name.replace('-la-', '-tr-')]
+        root = MODEL_DIR if project == P_SMP else '/pub'  # OCTDL SAIL writes to RETfound_results, the baselines do not
+        _, _, _, script, *args = cmd.split()
+        [py] = dry_run(script, *args)
+        assert f'--resume {root}/{run}/checkpoint-best.pth ' in py, name
+        assert '--task OCTDL_DME-seed1952 ' in py and '--use_split test ' in py
+        assert '--data_path /orange/ruogu.fang/tienyuchang/OCTDL/DME_all.csv ' in py
+    # the rows of run_xai_layermap_multirun_octdl_testset.sh: baselines on the encoder, SAIL fuse on the head
+    assert cmds[2].endswith(' 224 dec weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 encoder -1 conv')
+    assert cmds[3].endswith(' 380 dec weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 encoder -1 conv')
+    assert cmds[4].endswith(' 512 fuse weighted_sum 0.5 decoder_to_encoder 9 pre -2 -1 head -1 conv --seg_mask '
+                            '--smp_learnable_alpha')
+    # the OCTDL baseline trainings pass no --output_dir: by default their run dirs are under ./output_dir
+    default = _cmds(run_all('1952', 'lesion', CHECK_CKPT='0'))
+    assert f'/output_dir/{trained["ms-train-1952-tr-OCTDL-DME_all-resnet-50"][1]}/checkpoint-best.pth ' in default[1]
+
+
+def test_lesion_waits_for_the_octdl_trainings_and_is_off_with_only_sail_enc(tmp_path):
+    res = run_all('1952', 'lesion', PUB_MODEL_DIR=str(tmp_path), MODEL_DIR=str(tmp_path))
+    assert res.returncode == 0 and not _cmds(res) and res.stderr.count('[skip] training not finished') == 5
+    assert not _cmds(run_all('1952', 'lesion', CHECK_CKPT='0', ONLY='sail-enc'))
+
+
+def test_lesion_resume_skips_completed_jobs_by_slurm_state(tmp_path):
+    done = 'ms-train-1952-la-OCTDL-DME_all-resnet-50'
+    res = run_all('1952', 'lesion', slurm=True, CHECK_CKPT='0', **slurm_env(tmp_path, sacct=[done]), **wb_env())
+    assert len(_names(res)) == 4 and done not in _names(res) and f'[skip] already done: {done}' in res.stderr
+    assert 'warning: no wandb run' not in res.stderr  # its runs log no test_* metrics: wandb is not consulted
