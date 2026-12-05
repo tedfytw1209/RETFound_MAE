@@ -17,6 +17,7 @@
 #   sbatch NCex_E6_eval.sh <RUN_ID> xai     <MODEL> <VARIANT> <XAI>   [DATASET=DME_binary_all_split]
 #   sbatch NCex_E6_eval.sh <RUN_ID> merge | aggregate
 #   sbatch NCex_E6_eval.sh <RUN_ID> select [DATASET=DME_binary_all_split]
+# xai: submit with --time=72:00:00 (NC_submit_all.sh does)
 #   MODEL    SAIL | ResNet-50 | RETFound | EffNet-B4 | ViT-B16
 #   VARIANT  full        the reference Stage-II checkpoint, NOT an E6 retrain: ref_ckpt (NCex_sbatch_common.sh) = the
 #                        paper run at the original seed, the multiseed_run_all.sh run (+ RUN_SUFFIX) with SEED
@@ -78,7 +79,10 @@ case "${STAGE}" in
             e6_variant_ok "${MODEL_TAG}" "${VARIANT}" || exit 1
         fi
         if [ "${STAGE}" = "xai" ] && [ "${VARIANT}" = "full" ]; then
-            echo "xai on full is not run by E6: full is the reference checkpoint (ref_ckpt), already XAI-evaluated by the"                  "paper / multiseed_run_all.sh evals; use those results. (An E6 run on the same checkpoint, CSV and method"                  "would make multiseed_run_all.sh treat its own eval as done: util/multiseed.py matches wandb runs on"                  "config resume|xai|data_path.)" >&2
+            echo "xai on full is not run by E6: full is the reference checkpoint (ref_ckpt), already XAI-evaluated by the" \
+                "paper / multiseed_run_all.sh evals; use those results. (An E6 run on the same checkpoint, CSV and method" \
+                "would make multiseed_run_all.sh treat its own eval as done: util/multiseed.py matches wandb runs on" \
+                "config resume|xai|data_path.)" >&2
             exit 1
         fi
         if [ "${STAGE}" = "metrics" ]; then

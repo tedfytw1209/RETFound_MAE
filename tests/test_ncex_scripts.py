@@ -766,3 +766,47 @@ def test_e6_eval_rejects_bad_arguments(argv, msg):
 def test_e6_eval_rejects_a_bad_seed_mode():
     out = ncex_run('NCex_E6_eval.sh', 'R', 'metrics', 'SAIL', 'full', 'test', SEED='1952', SEED_MODE='bogus')
     assert out.returncode != 0 and 'CMD python' not in out.stdout
+
+
+# --- NC_submit_all.sh (dry run: nc_submit prints "[dry] sbatch --job-name=<name> <args>" and the id dry_<name>) -------
+def submit_all(*args, **env):
+    out = subprocess.run(['bash', '-c', NCEX_STUBS + 'bash NC_submit_all.sh "$@"', '_', *args], cwd=REPO, text=True,
+                         capture_output=True, check=True,
+                         env=_ncex_env(DRY_RUN='1', RESULTS_ROOT_OVERRIDE='/nonexistent', E6_RUN_ID='R', **env))
+    return [l[len('[dry] sbatch '):] for l in out.stderr.splitlines() if l.startswith('[dry] sbatch')]
+
+
+def test_submit_all_default_e6_grid_and_dependencies():
+    dry = submit_all('default', EXPS='E6', LAMBDAS='0.1 1')
+    trains = [l for l in dry if 'NCex_E6_train.sh' in l]
+    assert len(trains) == 1 + 2 + 4
+    m = [l for l in dry if 'NCex_E6_eval.sh R metrics SAIL segloss1 ' in l]
+    assert len(m) == 2 and all('--dependency=afterok:dry_NCex_E6_train_SAIL_segloss1_sorig_R ' in l for l in m)
+    assert any('metrics SAIL full val' in l and '--dependency' not in l for l in dry)
+    xai = [l for l in dry if 'NCex_E6_eval.sh R xai ' in l]
+    assert len(xai) == 7 and all('--time=72:00:00' in l and '--dependency=afterok:dry_NCex_E6_train_' in l for l in xai)
+    merge = [l for l in dry if 'NCex_E6_eval.sh R merge' in l]
+    assert len(merge) == 1 and merge[0].count('dry_NCex_E6_metrics_') == 2 * (1 + 5 + 7)
+    sel = [l for l in dry if 'NCex_E6_eval.sh R select' in l]
+    assert sel and '--dependency=afterok:dry_NCex_E6_merge_R ' in sel[0] and '--time=02:00:00' in sel[0]
+
+
+def test_submit_all_seeds_mode_uses_the_lambda_and_exports_the_seed():
+    dry = submit_all('seeds', EXPS='E6', SEEDS='1952 5235', E6_LAMBDA='0.3')
+    trains = [l for l in dry if 'NCex_E6_train.sh' in l]
+    assert len(trains) == 2 * (1 + 1 + 4)
+    assert all('--export=ALL,SEED=1952,SEED_MODE=split ' in l or '--export=ALL,SEED=5235,SEED_MODE=split ' in l
+               for l in trains)
+    assert sum('segloss0.3' in l for l in trains) == 2 and not any('segloss1 ' in l for l in trains)
+    assert any('NCex_E6_eval.sh R aggregate' in l and '--dependency=afterok:dry_NCex_E6_merge_R ' in l for l in dry)
+
+
+def test_submit_all_seeds_mode_without_lambda_fails():
+    with pytest.raises(subprocess.CalledProcessError):
+        submit_all('seeds', EXPS='E6', SEEDS='1952')
+
+
+def test_submit_all_e5_chain():
+    dry = submit_all('default', EXPS='E5', E5_RUN_IDS='X:retina')
+    assert 'NCex_E5_make_data.sh X retina' in dry[0]
+    assert sum('NCex_E5_train.sh X ' in l for l in dry) == 5 and sum('NCex_E5_eval.sh X ' in l for l in dry) == 6
