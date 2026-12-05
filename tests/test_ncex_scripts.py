@@ -60,7 +60,7 @@ NCEX_STUBS = ("exec 3>&1; export NCEX_JOBS=$(mktemp); trap 'rm -f \"$NCEX_JOBS\"
               'export -f torchrun python sbatch module conda squeue; ')
 # environment knobs that would change the commands: the golden runs never inherit them
 NCEX_CLEAR_ENV = ('RESULTS_ROOT_OVERRIDE', 'SAIL_EPOCHS', 'BASE_EPOCHS', 'RUN_SUFFIX', 'SPLIT_DIR', 'N_PER_CLASS',
-                  'TIMM_FUSED_ATTN', 'RERUN_DONE', 'DRY_RUN')
+                  'TIMM_FUSED_ATTN', 'RERUN_DONE', 'DRY_RUN', 'BASE_SPLIT')
 
 
 def _slug(tag):
@@ -81,23 +81,29 @@ CASES = {
     'e5_eval_launch': ('NCex_E5_eval.sh', ('R',)),
     **{f'e5_eval_{_slug(m)}': ('NCex_E5_eval.sh', ('R', m)) for m in NCEX_MODELS},
     'e5_eval_merge': ('NCex_E5_eval.sh', ('R', 'merge')),
+    # E6 (recorded when NCex_E6_train.sh was written); an optional third element is extra environment
+    'e6_train_sail_frozen': ('NCex_E6_train.sh', ('R', 'SAIL', 'frozen')),
+    'e6_train_sail_segloss0.3': ('NCex_E6_train.sh', ('R', 'SAIL', 'segloss0.3')),
+    'e6_train_effnetb4_frozen': ('NCex_E6_train.sh', ('R', 'EffNet-B4', 'frozen')),
+    'e6_train_sail_frozen_s1952': ('NCex_E6_train.sh', ('R', 'SAIL', 'frozen'), {'SEED': '1952'}),
 }
 
 
-def _ncex_env():
-    env = _env(RUN_ID='R')
+def _ncex_env(**extra):
+    env = _env(RUN_ID='R')  # SEED / SEED_MODE never inherited
     for k in NCEX_CLEAR_ENV:
         env.pop(k, None)
+    env.update(extra)
     return env
 
 
-def ncex_run(script, *args):
+def ncex_run(script, *args, **extra):
     return subprocess.run(['bash', '-c', NCEX_STUBS + 'bash "$@"', 'ncex_run', script, *args],
-                          cwd=REPO, env=_ncex_env(), capture_output=True, text=True)
+                          cwd=REPO, env=_ncex_env(**extra), capture_output=True, text=True)
 
 
-def ncex_dry_run(script, *args):
-    out = ncex_run(script, *args)
+def ncex_dry_run(script, *args, **extra):
+    out = ncex_run(script, *args, **extra)
     assert out.returncode == 0, out.stderr
     return [line[4:] for line in out.stdout.splitlines() if line.startswith('CMD ')]
 
@@ -158,8 +164,8 @@ def _golden(name, got):
 
 @pytest.mark.parametrize('name', sorted(CASES))
 def test_ncex_commands_unchanged(name):
-    script, args = CASES[name]
-    got = canon(ncex_dry_run(script, *args))
+    script, args, *env = CASES[name]
+    got = canon(ncex_dry_run(script, *args, **(env[0] if env else {})))
     assert any(not c.startswith(('module ', 'conda ')) for c in got), f'{name}: no job command'
     assert not any(REPO in c or REPO.replace(os.sep, '/') in c for c in got)  # machine-independent
     _golden(name, got)
@@ -317,3 +323,145 @@ def test_train_done(tmp_path):
 def test_nc_setup_job():
     assert common_out('nc_setup_job octxai; echo "port=$MASTER_PORT"', SLURM_JOBID='98761234').splitlines() == \
         ['MODULE load conda', 'CONDA activate octxai', 'port=11234']
+
+
+# --- NCex_E6_train.sh -------------------------------------------------------------------------------------------------
+E6_CKPT_OUT = '/orange/ruogu.fang/tienyuchang/RETfound_XAI_results/NCex/E6/R/checkpoints'
+UF_SPLIT = '/orange/ruogu.fang/tienyuchang/OCTRFF_Data/data/UF-cohort/IRB2024_v5_all/split'
+
+
+def e6_train(model, variant, **env):
+    """The torchrun line of `sbatch NCex_E6_train.sh R <model> <variant>` (module/conda lines dropped)."""
+    cmds = ncex_dry_run('NCex_E6_train.sh', 'R', model, variant, **env)
+    assert [c.split()[0] for c in cmds] == ['module', 'conda', 'torchrun'], cmds
+    assert cmds[1] == 'conda activate retfound_new'
+    return cmds[-1]
+
+
+def parse_train_argv(cmd):
+    """A captured 'torchrun ... main_finetune[_smp].py ...' line, parsed by that main's real parser (fails on stray
+    tokens / unknown flags)."""
+    argv = shlex.split(cmd)
+    main = next(t for t in argv if t.endswith('.py'))
+    if main == 'main_finetune_smp.py':
+        from main_finetune_smp import get_args_parser
+    else:
+        assert main == 'main_finetune.py'
+        from main_finetune import get_args_parser
+    parser = get_args_parser()
+    return parser, parser.parse_args(argv[argv.index(main) + 1:])
+
+
+def e6_ckpt_path(cmd):
+    """Where the main writes checkpoint-best.pth: os.path.join(output_dir, task, model_add_dir, 'checkpoint-best.pth')
+    with the seed suffix inserted before the task's trailing '/' (util.multiseed.apply_seed_suffix, called in both
+    mains' __main__); model_add_dir is '' without --bootstrap_runs / --CV."""
+    from util.multiseed import apply_seed_suffix
+    parser, args = parse_train_argv(cmd)
+    assert not args.bootstrap_runs and not getattr(args, 'CV', False)  # main_finetune_smp.py has no --CV
+    task = apply_seed_suffix(args.task, args.split_seed, args.seed, parser.get_default('seed'))
+    return os.path.join(args.output_dir, task, '', 'checkpoint-best.pth').replace(os.sep, '/')
+
+
+def test_e6_train_sail_variants():
+    frozen = e6_train('SAIL', 'frozen')
+    seg = e6_train('SAIL', 'segloss0.3')
+    for c in (frozen, seg):
+        assert c.startswith('torchrun') and 'main_finetune_smp.py' in c and '--seg_mask' in c and '--testval' not in c
+        assert f'--data_path {UF_SPLIT}/tune8-eval2/DME_binary_all_split.csv ' in c
+        assert '--split_seed' not in c and ' --seed ' not in c
+    assert '--fix_extractor' in frozen and '--frozen_eval' in frozen and '--seg_distill_weight' not in frozen
+    assert '--seg_distill_weight 0.3' in seg and '--fix_extractor' not in seg and '--frozen_eval' not in seg
+    assert '--seg_teacher_ckpt' not in seg  # teacher = --finetune = the Stage-I seg checkpoint
+    assert '--task NCex_E6-SAIL-segloss0.3-DME_binary_all_split/' in seg
+    _, args = parse_train_argv(seg)
+    assert args.seg_distill_weight == 0.3 and args.finetune == SEG and args.model == 'SMP' and args.SMPMode == 'fuse'
+
+
+@pytest.mark.parametrize('model,size', [('ResNet-50', 224), ('EffNet-B4', 380), ('RETFound', 224), ('ViT-B16', 224)])
+def test_e6_train_baseline_frozen(model, size):
+    c = e6_train(model, 'frozen')
+    assert 'main_finetune.py' in c and '--fix_extractor' in c and '--frozen_eval' in c and f'--input_size {size}' in c
+    assert '--testval' not in c and '--seg_' not in c
+    _, args = parse_train_argv(c)
+    m, ft, _ = SPECS[model].split()
+    assert (args.model, args.finetune, args.input_size) == (m, ft, size)
+    assert args.data_path == f'{UF_SPLIT}/tune8-eval2/DME_binary_all_split.csv' and args.nb_classes == 2
+
+
+def test_e6_train_full_is_the_paper_recipe():
+    for model in NCEX_MODELS:
+        c = e6_train(model, 'full')
+        assert not any(f in c for f in ('--fix_extractor', '--frozen_eval', '--seg_distill_weight', '--testval'))
+        assert f'--task NCex_E6-{model}-full-DME_binary_all_split/' in c
+
+
+def test_e6_train_data_and_out_flags_match_e5():
+    """Same UF data flags as E5 (only data_path / img_dir differ: E6 reads the real UF DME split) and the same model
+    flags as the E5 run of that model (only the variant flags are added)."""
+    def flags(c):
+        return set(canon([c])[0].split(' --')[1:])
+    for model in NCEX_MODELS:
+        e5 = ncex_dry_run('NCex_E5_train.sh', 'R', model)[-1]
+        e6 = e6_train(model, 'frozen')
+        drop = ('data_path ', 'img_dir ', 'task ', 'output_dir ', 'log_dir ', 'master_port')
+        e5f = {f for f in flags(e5) if not f.startswith(drop)}
+        e6f = {f for f in flags(e6) if not f.startswith(drop)}
+        assert e6f - e5f == {'fix_extractor', 'frozen_eval'} and e5f - e6f == set()
+        assert '--img_dir /orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/ ' in e6
+
+
+def test_e6_train_seed_split():
+    c = e6_train('SAIL', 'frozen', SEED='1952')
+    assert f'--data_path {UF_SPLIT}/tune8-eval2-s1952/DME_binary_all_split.csv ' in c and '--split_seed 1952' in c
+    assert '--task NCex_E6-SAIL-frozen-DME_binary_all_split/' in c  # the main appends -s1952
+    c = e6_train('ResNet-50', 'frozen', SEED='1952', SEED_MODE='split')
+    assert '/split/tune8-eval2-s1952/' in c and '--split_seed 1952' in c and ' --seed ' not in c
+
+
+def test_e6_train_seed_train_mode():
+    for model in ('SAIL', 'ViT-B16'):
+        c = e6_train(model, 'frozen', SEED='1952', SEED_MODE='train')
+        assert f'--data_path {UF_SPLIT}/tune8-eval2/DME_binary_all_split.csv ' in c
+        assert '--seed 1952' in c and '--split_seed' not in c
+
+
+def test_e6_train_seed_42_is_the_original_run():
+    assert e6_train('SAIL', 'frozen', SEED='42') == e6_train('SAIL', 'frozen')
+
+
+@pytest.mark.parametrize('model,variant,env,want', [
+    ('SAIL', 'frozen', {}, 'NCex_E6-SAIL-frozen-DME_binary_all_split'),
+    ('SAIL', 'segloss0.3', {'SEED': '1952'}, 'NCex_E6-SAIL-segloss0.3-DME_binary_all_split-s1952'),
+    ('EffNet-B4', 'frozen', {'SEED': '1952'}, 'NCex_E6-EffNet-B4-frozen-DME_binary_all_split-s1952'),
+    ('ViT-B16', 'frozen', {'SEED': '7', 'SEED_MODE': 'train'}, 'NCex_E6-ViT-B16-frozen-DME_binary_all_split-seed7'),
+    ('SAIL', 'frozen', {'SEED': '7', 'SEED_MODE': 'train'}, 'NCex_E6-SAIL-frozen-DME_binary_all_split-seed7'),
+])
+def test_e6_train_checkpoint_layout(model, variant, env, want):
+    """Pins the layout documented in the script header (the E6 eval rebuilds it):
+    ${RESULTS_ROOT}/NCex/E6/<RUN_ID>/checkpoints/NCex_E6-<MODEL>-<VARIANT>-<DATASET><RUN_SUFFIX>/checkpoint-best.pth"""
+    assert e6_ckpt_path(e6_train(model, variant, **env)) == f'{E6_CKPT_OUT}/{want}/checkpoint-best.pth'
+    suffix = common_out('source ./multiseed_env.sh >/dev/null && echo "x${RUN_SUFFIX}"', **env)[1:]
+    assert want.endswith('DME_binary_all_split' + suffix)
+
+
+@pytest.mark.parametrize('args,msg', [
+    (('ResNet-50', 'segloss1'), 'SAIL only'),
+    (('SAIL', 'seglossX'), 'Bad seg-loss weight'),
+    (('SAIL', 'segloss'), 'Bad seg-loss weight'),
+    (('SAIL', 'segloss0'), 'Bad seg-loss weight'),
+    (('SAIL', 'segloss0.0'), 'Bad seg-loss weight'),
+    (('SAIL', 'segloss-1'), 'Bad seg-loss weight'),
+    (('SAIL', 'nonsense'), 'Unknown variant'),
+    (('VGG', 'frozen'), 'Unknown model'),
+    (('SAIL',), 'usage'),
+])
+def test_e6_train_rejects_bad_arguments(args, msg):
+    out = ncex_run('NCex_E6_train.sh', 'R', *args)
+    assert out.returncode != 0 and msg in out.stderr
+    assert not any(l.startswith(('CMD torchrun', 'CMD conda')) for l in out.stdout.splitlines())
+
+
+def test_e6_train_rejects_a_bad_seed_mode():
+    out = ncex_run('NCex_E6_train.sh', 'R', 'SAIL', 'frozen', SEED='1952', SEED_MODE='bogus')
+    assert out.returncode != 0 and 'CMD torchrun' not in out.stdout
