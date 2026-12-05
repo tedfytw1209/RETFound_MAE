@@ -34,6 +34,12 @@ baseline_spec() { # <tag> -> "<MODEL> <FINETUNED_MODEL> <INPUT_SIZE>" (native in
     esac
 }
 
+# e6_train_size <tag> <native size>: E6 trains and scores baselines at the size of their reference (`full`)
+# checkpoints, so full vs frozen differ only in what is trained. The paper / multiseed base runs
+# (finetune_retfound_UFbenchmark_irb2024v5_full*.sh) hardcode --input_size 224, EffNet-B4 included; XAI keeps the
+# native size, as the paper XAI evals do.
+e6_train_size() { if [ "$1" = "EffNet-B4" ]; then echo 224; else echo "$2"; fi; }
+
 # --- E6 (anatomy retention after Stage II): argument checks and checkpoint layout, shared by NCex_E6_train.sh, the
 # E6 eval and NC_submit_all.sh (which can run the checks on the login node, before anything is submitted)
 # nc_name_ok <what> <value>: a run id / dataset name usable in a path and a job name (not . / .., no leading - or .)

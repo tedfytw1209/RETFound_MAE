@@ -110,7 +110,8 @@ if [ "${STAGE}" = "metrics" ] || [ "${STAGE}" = "xai" ]; then
     else
         SPEC=$(baseline_spec "${MODEL_TAG}") || exit 1
         read -r MODEL FINETUNED_MODEL INPUT_SIZE <<< "${SPEC}"
-        MODEL_FLAGS="--model ${MODEL} --finetune ${FINETUNED_MODEL} --input_size ${INPUT_SIZE}"
+        # metrics at the training size (224 for EffNet-B4, like its reference checkpoints); xai keeps INPUT_SIZE
+        MODEL_FLAGS="--model ${MODEL} --finetune ${FINETUNED_MODEL} --input_size $(e6_train_size "${MODEL_TAG}" "${INPUT_SIZE}")"
     fi
     case "${VARIANT}" in
         stage1) CKPT="" ;;

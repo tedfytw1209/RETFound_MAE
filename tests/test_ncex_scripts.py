@@ -394,7 +394,8 @@ def test_e6_train_sail_variants():
     assert args.seg_distill_weight == 0.3 and args.finetune == SEG and args.model == 'SMP' and args.SMPMode == 'fuse'
 
 
-@pytest.mark.parametrize('model,size', [('ResNet-50', 224), ('EffNet-B4', 380), ('RETFound', 224), ('ViT-B16', 224)])
+# EffNet-B4 at 224 in E6: its reference (`full`) checkpoints were trained at 224 (e6_train_size)
+@pytest.mark.parametrize('model,size', [('ResNet-50', 224), ('EffNet-B4', 224), ('RETFound', 224), ('ViT-B16', 224)])
 def test_e6_train_baseline_frozen(model, size):
     c = e6_train(model, 'frozen')
     assert 'main_finetune.py' in c and '--fix_extractor' in c and '--frozen_eval' in c and f'--input_size {size}' in c
@@ -423,7 +424,8 @@ def test_e6_train_data_and_out_flags_match_e5():
         drop = ('data_path ', 'img_dir ', 'task ', 'output_dir ', 'log_dir ', 'master_port')
         e5f = {f for f in flags(e5) if not f.startswith(drop)}
         e6f = {f for f in flags(e6) if not f.startswith(drop)}
-        assert e6f - e5f == {'fix_extractor', 'frozen_eval'} and e5f - e6f == set()
+        size = {'EffNet-B4': ({'input_size 224'}, {'input_size 380'})}.get(model, (set(), set()))  # e6_train_size
+        assert e6f - e5f == {'fix_extractor', 'frozen_eval'} | size[0] and e5f - e6f == size[1]
         assert '--img_dir /orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/ ' in e6
 
 
@@ -625,7 +627,7 @@ def test_e6_eval_metrics_parses():
     assert e6.run_name(sail) == 'NCex_E6-SAIL-segloss1-DME_binary_all_split-s1952'
     base = parse_e6_argv(e6_eval('metrics', 'EffNet-B4', 'frozen', 'test', seed=7, mode='train')[0])
     assert (base.model, base.finetune, base.input_size, base.seed) == ('timm_efficientnet-b4', 'timm_efficientnet-b4',
-                                                                      380, 7)
+                                                                      224, 7)
     assert base.resume == f'{E6_CKPT_OUT}/{e6.run_name(base)}/checkpoint-best.pth'
     assert e6.run_name(base).endswith('-seed7') and e6.model_kind(base) == 'baseline'
     stage1 = parse_e6_argv(e6_eval('metrics', 'SAIL', 'stage1', 'test')[0])

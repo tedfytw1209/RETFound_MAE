@@ -17,7 +17,7 @@
 #   sbatch NCex_E6_train.sh <RUN_ID> <MODEL> <VARIANT> [DATASET=DME_binary_all_split]
 #   RUN_ID, DATASET  letters, digits, . _ -; DATASET must be a binary UF dataset (name contains "binary"):
 #                    --nb_classes 2 is hardcoded
-#   MODEL   SAIL | ResNet-50 | RETFound | EffNet-B4 | ViT-B16   (EffNet-B4 at its native 380, like E5)
+#   MODEL   SAIL | ResNet-50 | RETFound | EffNet-B4 | ViT-B16   (EffNet-B4 at 224, like its reference checkpoints)
 #   VARIANT frozen      --fix_extractor --frozen_eval (backbone weights, BN stats and dropout fixed; only the head trains)
 #           segloss<λ>  SAIL only: CE + λ * Stage-I seg loss (--seg_distill_weight λ, SMP/seg_distill.py; teacher =
 #                       --finetune = the Stage-I seg checkpoint). λ > 0 written canonically (lambda_ok): segloss0.3,
@@ -52,6 +52,7 @@ esac
 if [ "${MODEL_TAG}" != "SAIL" ]; then
     SPEC=$(baseline_spec "${MODEL_TAG}") || exit 1
     read -r MODEL FINETUNED_MODEL INPUT_SIZE <<< "${SPEC}"
+    INPUT_SIZE=$(e6_train_size "${MODEL_TAG}" "${INPUT_SIZE}")   # match the 224 reference checkpoints
 fi
 
 # flag strings are expanded unquoted on purpose; every value in them is validated above (no spaces)
