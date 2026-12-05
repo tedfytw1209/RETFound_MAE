@@ -1,13 +1,13 @@
-sbatch NCex_E4_sanity.sh samples UF_DME R --job-name=NCex_E4_samples --parsable
-sbatch NCex_E4_sanity.sh samples OCTDL_ERM R --job-name=NCex_E4_samples --parsable
-sbatch NCex_E4_sanity.sh run SAIL UF_DME R --dependency=afterok:job1:job2 --job-name=NCex_E4_SAIL_UF_DME --parsable
-sbatch NCex_E4_sanity.sh run ResNet-50 UF_DME R --dependency=afterok:job1:job2 --job-name=NCex_E4_ResNet-50_UF_DME --parsable
-sbatch NCex_E4_sanity.sh run RETFound UF_DME R --dependency=afterok:job1:job2 --job-name=NCex_E4_RETFound_UF_DME --parsable
-sbatch NCex_E4_sanity.sh run EffNet-B4 UF_DME R --dependency=afterok:job1:job2 --job-name=NCex_E4_EffNet-B4_UF_DME --parsable
-sbatch NCex_E4_sanity.sh run ViT-B16 UF_DME R --dependency=afterok:job1:job2 --job-name=NCex_E4_ViT-B16_UF_DME --parsable
-sbatch NCex_E4_sanity.sh run SAIL OCTDL_ERM R --dependency=afterok:job1:job2 --job-name=NCex_E4_SAIL_OCTDL_ERM --parsable
-sbatch NCex_E4_sanity.sh run ResNet-50 OCTDL_ERM R --dependency=afterok:job1:job2 --job-name=NCex_E4_ResNet-50_OCTDL_ERM --parsable
-sbatch NCex_E4_sanity.sh run RETFound OCTDL_ERM R --dependency=afterok:job1:job2 --job-name=NCex_E4_RETFound_OCTDL_ERM --parsable
-sbatch NCex_E4_sanity.sh run EffNet-B4 OCTDL_ERM R --dependency=afterok:job1:job2 --job-name=NCex_E4_EffNet-B4_OCTDL_ERM --parsable
-sbatch NCex_E4_sanity.sh run ViT-B16 OCTDL_ERM R --dependency=afterok:job1:job2 --job-name=NCex_E4_ViT-B16_OCTDL_ERM --parsable
-sbatch NCex_E4_sanity.sh merge R --dependency=afterok:job3:job4:job5:job6:job7:job8:job9:job10:job11:job12 --job-name=NCex_E4_merge
+sbatch --job-name=NCex_E4_samples --parsable NCex_E4_sanity.sh samples UF_DME R
+sbatch --job-name=NCex_E4_samples --parsable NCex_E4_sanity.sh samples OCTDL_ERM R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_SAIL_UF_DME --parsable NCex_E4_sanity.sh run SAIL UF_DME R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_ResNet-50_UF_DME --parsable NCex_E4_sanity.sh run ResNet-50 UF_DME R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_RETFound_UF_DME --parsable NCex_E4_sanity.sh run RETFound UF_DME R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_EffNet-B4_UF_DME --parsable NCex_E4_sanity.sh run EffNet-B4 UF_DME R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_ViT-B16_UF_DME --parsable NCex_E4_sanity.sh run ViT-B16 UF_DME R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_SAIL_OCTDL_ERM --parsable NCex_E4_sanity.sh run SAIL OCTDL_ERM R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_ResNet-50_OCTDL_ERM --parsable NCex_E4_sanity.sh run ResNet-50 OCTDL_ERM R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_RETFound_OCTDL_ERM --parsable NCex_E4_sanity.sh run RETFound OCTDL_ERM R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_EffNet-B4_OCTDL_ERM --parsable NCex_E4_sanity.sh run EffNet-B4 OCTDL_ERM R
+sbatch --dependency=afterok:job1:job2 --job-name=NCex_E4_ViT-B16_OCTDL_ERM --parsable NCex_E4_sanity.sh run ViT-B16 OCTDL_ERM R
+sbatch --dependency=afterok:job3:job4:job5:job6:job7:job8:job9:job10:job11:job12 --job-name=NCex_E4_merge NCex_E4_sanity.sh merge R

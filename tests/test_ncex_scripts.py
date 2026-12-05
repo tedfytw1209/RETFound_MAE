@@ -43,7 +43,10 @@ def test_A9_eval_smp_full_task_override_via_addcmd():
 
 
 # --- golden dry-run commands of the NCex E4/E5 scripts (recorded before NCex_sbatch_common.sh existed) ----------------
-# Record: UPDATE_GOLDEN=1 pytest tests/test_ncex_scripts.py -k unchanged   (only on the unmodified scripts)
+# The golden files pin what the E4/E5 scripts submit and run; a refactor must leave them unchanged (fix the script,
+# not the golden file). Re-record only for an intended command change, or when canon() itself changes (then record
+# with the new canon() on the old scripts too and show both agree):
+#   UPDATE_GOLDEN=1 pytest tests/test_ncex_scripts.py -k unchanged   (the run skips; review git diff tests/golden)
 GOLDEN = os.path.join(REPO, 'tests', 'golden')
 NCEX_MODELS = ('SAIL', 'ResNet-50', 'RETFound', 'EffNet-B4', 'ViT-B16')
 # Stubs (CMD lines on fd 3, so a command inside $(...) is still recorded): module/conda echo too (the conda env is part
@@ -53,7 +56,8 @@ NCEX_STUBS = ("exec 3>&1; export NCEX_JOBS=$(mktemp); trap 'rm -f \"$NCEX_JOBS\"
               'python(){ echo "CMD python${TIMM_FUSED_ATTN:+ [TIMM_FUSED_ATTN=$TIMM_FUSED_ATTN]} $*" >&3; }; '
               'sbatch(){ echo "CMD sbatch $*" >&3; echo >> "$NCEX_JOBS"; echo "job$(( $(wc -l < "$NCEX_JOBS") ))"; }; '
               'module(){ echo "CMD module $*" >&3; }; conda(){ echo "CMD conda $*" >&3; }; '
-              'export -f torchrun python sbatch module conda; ')
+              'squeue(){ :; }; '  # an empty queue: never the user's real one
+              'export -f torchrun python sbatch module conda squeue; ')
 # environment knobs that would change the commands: the golden runs never inherit them
 NCEX_CLEAR_ENV = ('RESULTS_ROOT_OVERRIDE', 'SAIL_EPOCHS', 'BASE_EPOCHS', 'RUN_SUFFIX', 'SPLIT_DIR', 'N_PER_CLASS',
                   'TIMM_FUSED_ATTN', 'RERUN_DONE', 'DRY_RUN')
@@ -98,22 +102,47 @@ def ncex_dry_run(script, *args):
     return [line[4:] for line in out.stdout.splitlines() if line.startswith('CMD ')]
 
 
+def _canon_side(tokens):
+    """Positional tokens (before the first flag, or after a '--flag=value') in order, then the '--flag values...'
+    groups, stably sorted by flag name: a repeated flag keeps its relative order (argparse: the last one wins)."""
+    pos, groups = [], []
+    for tok in tokens:
+        if tok.startswith('--'):
+            groups.append([tok])
+        elif groups and '=' not in groups[-1][0]:
+            groups[-1].append(tok)
+        else:
+            pos.append(tok)
+    groups.sort(key=lambda g: g[0].split('=', 1)[0])
+    return pos + [' '.join(g) for g in groups]
+
+
 def canon(cmds):
-    """Flag order may change, flags may not. Each '--flag values...' group is kept whole (a swap like
-    --enc_idx -1 --dec_idx -2 is caught) and the groups are sorted; the positional tokens (before the first flag,
-    *.py / *.sh, and after a '--flag=value') keep their order in front."""
+    """Flag order may change, flags may not. The command is split at its first *.py / *.sh token into the launcher
+    side (torchrun / sbatch / python and their flags) and the script side; each side is canonicalised on its own:
+    every '--flag values...' group stays whole (a swap like --enc_idx -1 --dec_idx -2 is caught), the groups are
+    sorted, and the positional arguments right after the script name stay with the script."""
     out = []
     for c in cmds:
-        pos, groups = [], []
-        for tok in c.split():
-            if tok.startswith('--'):
-                groups.append([tok])
-            elif groups and '=' not in groups[-1][0] and not tok.endswith(('.py', '.sh')):
-                groups[-1].append(tok)
-            else:
-                pos.append(tok)
-        out.append(' '.join(pos + sorted(' '.join(g) for g in groups)))
+        toks = c.split()
+        i = next((k for k, t in enumerate(toks) if t.endswith(('.py', '.sh'))), None)
+        if i is None:
+            out.append(' '.join(_canon_side(toks)))
+        else:
+            out.append(' '.join(_canon_side(toks[:i]) + [toks[i]] + _canon_side(toks[i + 1:])))
     return out
+
+
+def test_canon():
+    assert canon(['python x.py --task a --b 1 --task b']) == ['python x.py --b 1 --task a --task b']
+    assert canon(['python x.py --task b --task a']) == ['python x.py --task b --task a']  # last --task wins
+    assert canon(['python x.py --enc_idx -2 --dec_idx -1']) != canon(['python x.py --enc_idx -1 --dec_idx -2'])
+    assert canon(['python x.py --b 1 --a 2']) == canon(['python x.py --a 2 --b 1'])
+    assert canon(['sbatch --parsable --job-name=J --dependency=afterok:job1 s.sh run SAIL R']) == \
+        ['sbatch --dependency=afterok:job1 --job-name=J --parsable s.sh run SAIL R']
+    assert canon(['torchrun --nproc_per_node=1 --master_port=1 m.py --lr 1']) == \
+        ['torchrun --master_port=1 --nproc_per_node=1 m.py --lr 1']
+    assert canon(['conda activate env']) == ['conda activate env']
 
 
 def _golden(name, got):
@@ -122,6 +151,7 @@ def _golden(name, got):
         os.makedirs(GOLDEN, exist_ok=True)
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(got) + '\n')
+        pytest.skip('golden re-recorded; review git diff tests/golden')
     with open(path, encoding='utf-8') as f:  # universal newlines: a CRLF checkout compares equal
         assert got == f.read().splitlines()
 
@@ -249,9 +279,25 @@ def test_nc_submit():
     # already queued under that name: skipped
     out = common('squeue(){ echo other; echo job_a; }; nc_submit job_a false x.sh', DRY_RUN='1')
     assert out.stdout == '' and '[skip] queued: job_a' in out.stderr
+    # an empty done-test means never done
+    assert common_out("nc_submit job_a '' x.sh", DRY_RUN='1') == 'dry_job_a'
+    assert common_out("nc_submit job_a '' x.sh") == 'SBATCH --parsable --job-name=job_a x.sh'
     # real submit: sbatch --parsable --job-name=<name> <args>
     assert common_out('nc_submit job_a false --dependency=afterok:1 x.sh R') == \
         'SBATCH --parsable --job-name=job_a --dependency=afterok:1 x.sh R'
+    assert common_out('sbatch(){ echo "4321;hpg"; }; nc_submit job_a false x.sh') == '4321'
+
+
+@pytest.mark.parametrize('stub, msg', [
+    ('sbatch(){ echo "sbatch: error: bad" >&2; return 1; }', 'sbatch failed'),
+    ('sbatch(){ :; }', 'sbatch printed no job id'),
+])
+def test_nc_submit_fails_loudly_when_sbatch_fails(stub, msg):
+    out = common(stub + '; nc_submit job_a false x.sh')
+    assert out.returncode != 0 and out.stdout == '' and f'[error] {msg}: job_a' in out.stderr
+    # the documented caller pattern stops instead of chaining downstream jobs without the dependency
+    out = common(stub + '; JID=$(nc_submit job_a false x.sh) || exit 7; echo "next $(dep_flag $JID)"')
+    assert out.returncode == 7 and 'next' not in out.stdout
 
 
 def test_train_done(tmp_path):

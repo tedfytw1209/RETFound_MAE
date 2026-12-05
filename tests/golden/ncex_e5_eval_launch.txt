@@ -1,6 +1,6 @@
-sbatch NCex_E5_eval.sh R SAIL --job-name=NCex_E5_eval_SAIL --parsable
-sbatch NCex_E5_eval.sh R ResNet-50 --job-name=NCex_E5_eval_ResNet-50 --parsable
-sbatch NCex_E5_eval.sh R RETFound --job-name=NCex_E5_eval_RETFound --parsable
-sbatch NCex_E5_eval.sh R EffNet-B4 --job-name=NCex_E5_eval_EffNet-B4 --parsable
-sbatch NCex_E5_eval.sh R ViT-B16 --job-name=NCex_E5_eval_ViT-B16 --parsable
-sbatch NCex_E5_eval.sh R merge --dependency=afterok:job1:job2:job3:job4:job5 --job-name=NCex_E5_merge
+sbatch --job-name=NCex_E5_eval_SAIL --parsable NCex_E5_eval.sh R SAIL
+sbatch --job-name=NCex_E5_eval_ResNet-50 --parsable NCex_E5_eval.sh R ResNet-50
+sbatch --job-name=NCex_E5_eval_RETFound --parsable NCex_E5_eval.sh R RETFound
+sbatch --job-name=NCex_E5_eval_EffNet-B4 --parsable NCex_E5_eval.sh R EffNet-B4
+sbatch --job-name=NCex_E5_eval_ViT-B16 --parsable NCex_E5_eval.sh R ViT-B16
+sbatch --dependency=afterok:job1:job2:job3:job4:job5 --job-name=NCex_E5_merge NCex_E5_eval.sh R merge
