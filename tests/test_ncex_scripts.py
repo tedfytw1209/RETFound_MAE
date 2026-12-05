@@ -42,7 +42,7 @@ def test_A9_eval_smp_full_task_override_via_addcmd():
     assert args.seg_mask and not args.save_heatmaps
 
 
-# --- golden dry-run commands of the NCex E4/E5 scripts (recorded before NCex_sbatch_common.sh existed) -----------------
+# --- golden dry-run commands of the NCex E4/E5 scripts (recorded before NCex_sbatch_common.sh existed) ----------------
 # Record: UPDATE_GOLDEN=1 pytest tests/test_ncex_scripts.py -k unchanged   (only on the unmodified scripts)
 GOLDEN = os.path.join(REPO, 'tests', 'golden')
 NCEX_MODELS = ('SAIL', 'ResNet-50', 'RETFound', 'EffNet-B4', 'ViT-B16')
@@ -142,3 +142,132 @@ def test_ncex_e4_check_output_unchanged():
     assert lines and re.fullmatch(r'\d+ missing', lines[-1]) and out.returncode == int(lines[-1].split()[0])
     assert all(l.startswith(('OK      ', 'MISSING ')) for l in lines[:-1])
     _golden('e4_check', [l[8:] for l in lines[:-1]])
+
+
+# --- NCex_sbatch_common.sh helpers ------------------------------------------------------------------------------------
+CKPT_DIR = '/orange/ruogu.fang/tienyuchang/RETfound_results'
+SEG = '/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth'
+# the paper SAIL UF DME checkpoint NCex_E4_sanity.sh read before the refactor
+E4_SAIL_UF_DME = (f'{CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-{SEG}-OCT-bs16ep100lr5e-4optadamw-defaulteval-'
+                  'trsub0-fuse-smpweighted_sum-pre-9-fea-2-1-0.5-decoder_to_encoder-conv---seg_mask---smp_learnable_alpha-'
+                  '/checkpoint-best.pth')
+SPECS = {'ResNet-50': 'resnet-50 microsoft/resnet-50 224', 'RETFound': 'RETFound_mae RETFound_mae_natureOCT 224',
+         'EffNet-B4': 'timm_efficientnet-b4 timm_efficientnet-b4 380',
+         'ViT-B16': 'vit-base-patch16-224 google/vit-base-patch16-224-in21k 224'}
+
+
+def common(snippet, **extra):
+    """Run `snippet` in bash after sourcing NCex_sbatch_common.sh (sbatch/squeue/module/conda stubbed)."""
+    env = _ncex_env()
+    env.update(extra)
+    stubs = ('sbatch(){ echo "SBATCH $*"; }; squeue(){ :; }; module(){ echo "MODULE $*"; }; conda(){ echo "CONDA $*"; }; '
+             'date(){ :; }; hostname(){ :; }; pwd(){ :; }; ')
+    return subprocess.run(['bash', '-c', stubs + 'source ./NCex_sbatch_common.sh && ' + snippet],
+                          cwd=REPO, env=env, capture_output=True, text=True)
+
+
+def common_out(snippet, **extra):
+    out = common(snippet, **extra)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def test_common_is_silent_and_defines_the_models():
+    assert common_out('echo "${NCEX_MODELS[*]}|${NCEX_BASELINES[*]}"') == \
+        'SAIL ResNet-50 RETFound EffNet-B4 ViT-B16|ResNet-50 RETFound EffNet-B4 ViT-B16'
+    assert common_out('echo "$RESULTS_ROOT"') == '/orange/ruogu.fang/tienyuchang/RETfound_XAI_results'
+    assert common_out('echo "$RESULTS_ROOT"', RESULTS_ROOT_OVERRIDE='/tmp/r') == '/tmp/r'
+
+
+def test_uf_csv_split_dir():
+    base = '/orange/ruogu.fang/tienyuchang/OCTRFF_Data/data/UF-cohort/IRB2024_v5_all/split'
+    assert common_out('uf_csv DME_binary_all_split') == f'{base}/tune8-eval2/DME_binary_all_split.csv'
+    assert common_out('SPLIT_DIR=tune8-eval2-s7 uf_csv AMD_all_split') == f'{base}/tune8-eval2-s7/AMD_all_split.csv'
+    assert common_out('SPLIT_DIR= uf_csv X', SPLIT_DIR='tune8-eval2-s7') == f'{base}/tune8-eval2/X.csv'
+
+
+@pytest.mark.parametrize('tag', sorted(SPECS))
+def test_baseline_spec(tag):
+    assert common_out(f'baseline_spec {tag}') == SPECS[tag]
+
+
+def test_baseline_spec_and_ref_ckpt_reject_unknown_models():
+    for fn in ('baseline_spec', 'ref_ckpt'):
+        out = common(f'{fn} VGG DME_binary_all_split')
+        assert out.returncode != 0 and 'Unknown baseline VGG' in out.stderr and out.stdout == ''
+
+
+def test_ref_ckpt_original_run_is_the_E4_paper_checkpoint():
+    assert common_out('ref_ckpt SAIL DME_binary_all_split') == E4_SAIL_UF_DME
+    assert common_out('echo "$SAIL_PAPER_CKPT_UF_DME"') == E4_SAIL_UF_DME
+    assert common_out('RUN_SUFFIX= ref_ckpt SAIL DME_binary_all_split', RUN_SUFFIX='-s7') == E4_SAIL_UF_DME
+    assert common_out('ref_ckpt ViT-B16 DME_binary_all_split') == (
+        f'{CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-google/vit-base-patch16-224-in21k-OCT-'
+        'bs16ep50lr5e-4optadamw-defaulteval-trsub0--/checkpoint-best.pth')
+
+
+def _multiseed_run_all_names():
+    """smp_run / base_run / their settings / BASELINES, cut out of multiseed_run_all.sh (not run: it submits jobs)."""
+    with open(os.path.join(REPO, 'multiseed_run_all.sh'), encoding='utf-8') as f:
+        text = f.read()
+    keep = [l for l in text.splitlines()
+            if re.match(r'(data_type|MODEL_DIR|SEG_CKPT|SMP_[A-Z_]+)=|(base_run|smp_run)\(\)', l)]
+    baselines = re.search(r'^BASELINES=\((.*?)\)$', text, re.S | re.M).group(1)
+    return '\n'.join(keep), re.findall(r'"([^"]+)"', baselines)
+
+
+@pytest.mark.parametrize('suffix', ['-s1952', '-seed1952'])
+def test_ref_ckpt_multiseed_run_matches_multiseed_run_all(suffix):
+    defs, baselines = _multiseed_run_all_names()
+    assert sorted(baselines) == sorted(SPECS.values())  # same models, FINETUNED names and eval input sizes
+    want = common_out(defs + '\nRUN_SUFFIX=' + suffix + '\necho "$MODEL_DIR/$(smp_run DME_binary_all_split)${RUN_SUFFIX}"'
+                      + ''.join(f'; echo "$MODEL_DIR/$(base_run DME_binary_all_split {s.split()[1]})"'
+                                for s in SPECS.values()))
+    got = common_out('for t in SAIL ' + ' '.join(SPECS) + '; do ref_ckpt $t DME_binary_all_split; done',
+                     RUN_SUFFIX=suffix)
+    assert got.splitlines() == [w + '/checkpoint-best.pth' for w in want.splitlines()]
+    assert all(suffix + '/checkpoint-best.pth' in l for l in got.splitlines())
+
+
+def test_dep_flag():
+    assert common_out("dep_flag a '' b") == '--dependency=afterok:a:b'
+    assert common_out("dep_flag '' a") == '--dependency=afterok:a'
+    out = common("dep_flag; dep_flag '' ''")
+    assert out.returncode == 0 and out.stdout == ''
+
+
+def test_nc_submit():
+    # dry run: no sbatch, prints dry_<name>
+    out = common("nc_submit job_a false --time=1:00:00 NCex_E6_train.sh R SAIL", DRY_RUN='1')
+    assert out.stdout.strip() == 'dry_job_a' and '[dry] sbatch --job-name=job_a --time=1:00:00' in out.stderr
+    # done-test true: skipped (nothing printed), unless RERUN_DONE=1
+    out = common("nc_submit job_a true x.sh", DRY_RUN='1')
+    assert out.returncode == 0 and out.stdout == '' and '[skip] done: job_a' in out.stderr
+    assert common_out("nc_submit job_a true x.sh", DRY_RUN='1', RERUN_DONE='1') == 'dry_job_a'
+    # the done test is eval'ed (a shell expression)
+    assert common_out("nc_submit job_a '[ -n \"$NOPE\" ]' x.sh", DRY_RUN='1') == 'dry_job_a'
+    # already queued under that name: skipped
+    out = common('squeue(){ echo other; echo job_a; }; nc_submit job_a false x.sh', DRY_RUN='1')
+    assert out.stdout == '' and '[skip] queued: job_a' in out.stderr
+    # real submit: sbatch --parsable --job-name=<name> <args>
+    assert common_out('nc_submit job_a false --dependency=afterok:1 x.sh R') == \
+        'SBATCH --parsable --job-name=job_a --dependency=afterok:1 x.sh R'
+
+
+def test_train_done(tmp_path):
+    d = tmp_path.as_posix()
+    assert common(f'train_done {d} 50').returncode != 0  # nothing there
+    (tmp_path / 'log.txt').write_text('{"train_lr": 0.1, "epoch": 48, "n_parameters": 1}\n'
+                                      '{"train_lr": 0.1, "epoch": 49, "n_parameters": 1}\n')
+    assert common(f'train_done {d} 50').returncode != 0  # no checkpoint-best.pth
+    (tmp_path / 'checkpoint-best.pth').write_text('')
+    assert common(f'train_done {d} 50').returncode == 0
+    assert common(f'train_done {d} 100').returncode != 0  # still training
+    assert common(f'train_done {d} 5').returncode != 0    # "epoch": 4 is not "epoch": 49
+    (tmp_path / 'log.txt').write_text('{"epoch": 4}\n')
+    assert common(f'train_done {d} 5').returncode == 0
+
+
+def test_nc_setup_job():
+    assert common_out('nc_setup_job octxai; echo "port=$MASTER_PORT"', SLURM_JOBID='98761234').splitlines() == \
+        ['MODULE load conda', 'CONDA activate octxai', 'port=11234']

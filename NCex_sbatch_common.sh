@@ -1,0 +1,84 @@
+# NCex_sbatch_common.sh: shared paths, model flags, reference checkpoints and the submit helper of the NCex revision
+# scripts (E4 sanity, E5 planted cheat, E6 anatomy retention). Sourced, never run: source ./NCex_sbatch_common.sh
+RESULTS_ROOT=${RESULTS_ROOT_OVERRIDE:-/orange/ruogu.fang/tienyuchang/RETfound_XAI_results}
+CKPT_DIR=/orange/ruogu.fang/tienyuchang/RETfound_results
+SEG_CKPT=/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth
+THICKNESS_DIR=/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/Data/
+THICKNESS_CSV=/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/thickness_map.csv
+UF_IMG_DIR=/orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/
+UF_TYPE=IRB2024_v5_all
+# uf_csv <dataset>: the UF split CSV. SPLIT_DIR comes from multiseed_env.sh in the scripts that source it (E6);
+# E4/E5 call it as `SPLIT_DIR= uf_csv ...` (the original tune8-eval2 split)
+uf_csv() { echo "/orange/ruogu.fang/tienyuchang/OCTRFF_Data/data/UF-cohort/${UF_TYPE}/split/${SPLIT_DIR:-tune8-eval2}/$1.csv"; }
+NCEX_MODELS=(SAIL ResNet-50 RETFound EffNet-B4 ViT-B16)
+NCEX_BASELINES=(ResNet-50 RETFound EffNet-B4 ViT-B16)
+
+# SAIL = SMP fuse (finetune_retfound_UFbenchmark_irb2024v5_smp_full.sh paper configuration)
+SAIL_ARCH_FLAGS="--model SMP --finetune ${SEG_CKPT} --input_size 512 --SMPMode fuse --smp_fuse_mode weighted_sum --smp_alpha 0.5 --smp_size_match decoder_to_encoder --fusion_dim 9 --align pre --enc_idx -2 --dec_idx -1 --smp_classifier conv --seg_mask --smp_learnable_alpha"
+SAIL_EVAL_FLAGS="${SAIL_ARCH_FLAGS} --target_module head --select_index -1"
+SAIL_EPOCHS=${SAIL_EPOCHS:-100}
+SAIL_TRAIN_FLAGS="--savemodel --global_pool --batch_size 16 --world_size 1 --epochs ${SAIL_EPOCHS} --lr 5e-4 --optimizer adamw --layer_decay 0.65 --weight_decay 1e-4 --drop_path 0.0 --num_workers 8 --smp_alpha_type scalar ${SAIL_ARCH_FLAGS}"
+# baselines (finetune_retfound_UFbenchmark_irb2024v5_full.sh paper hyperparameters): add --model/--finetune/--input_size
+BASE_EPOCHS=${BASE_EPOCHS:-50}
+BASE_TRAIN_FLAGS="--savemodel --global_pool --batch_size 16 --world_size 1 --epochs ${BASE_EPOCHS} --lr 5e-4 --optimizer adamw --layer_decay 0.65 --weight_decay 0.05 --drop_path 0.2 --num_workers 16"
+
+baseline_spec() { # <tag> -> "<MODEL> <FINETUNED_MODEL> <INPUT_SIZE>" (native input size: EffNet-B4 at 380)
+    case "$1" in
+        ResNet-50) echo "resnet-50 microsoft/resnet-50 224" ;;
+        RETFound)  echo "RETFound_mae RETFound_mae_natureOCT 224" ;;
+        EffNet-B4) echo "timm_efficientnet-b4 timm_efficientnet-b4 380" ;;
+        ViT-B16)   echo "vit-base-patch16-224 google/vit-base-patch16-224-in21k 224" ;;
+        *) echo "Unknown baseline $1" >&2; return 1 ;;
+    esac
+}
+
+# Reference ("full", paper recipe) checkpoints. Two layouts (plan section 0, A10):
+#   original run (RUN_SUFFIX empty): the paper runs read by NCex_E4_sanity.sh
+#   multi-seed run: multiseed_run_all.sh smp_run / base_run + RUN_SUFFIX
+SAIL_SUFFIX="fuse-smpweighted_sum-pre-9-fea-2-1-0.5-decoder_to_encoder-conv---seg_mask---smp_learnable_alpha-"
+SAIL_MS_SUFFIX="fuse-smpweighted_sum-pre-9-fea-2-1-0.5-decoder_to_encoder-conv-alphascalar---seg_mask---smp_learnable_alpha-"
+SAIL_PAPER_CKPT_UF_DME="${CKPT_DIR}/DME_binary_all_split-${UF_TYPE}-all-${SEG_CKPT}-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-${SAIL_SUFFIX}/checkpoint-best.pth"
+ref_ckpt() { # <model tag> <UF dataset> [RUN_SUFFIX from the environment]
+    local spec ft
+    if [ "$1" = "SAIL" ]; then
+        if [ -z "${RUN_SUFFIX}" ]; then
+            echo "${CKPT_DIR}/$2-${UF_TYPE}-all-${SEG_CKPT}-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-${SAIL_SUFFIX}/checkpoint-best.pth"
+        else
+            echo "${CKPT_DIR}/$2-${UF_TYPE}-all-${SEG_CKPT}-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-${SAIL_MS_SUFFIX}${RUN_SUFFIX}/checkpoint-best.pth"
+        fi
+        return
+    fi
+    spec=$(baseline_spec "$1") || return 1
+    read -r _ ft _ <<< "${spec}"
+    if [ -z "${RUN_SUFFIX}" ]; then
+        echo "${CKPT_DIR}/$2-${UF_TYPE}-all-${ft}-OCT-bs16ep50lr5e-4optadamw-defaulteval-trsub0--/checkpoint-best.pth"
+    else
+        echo "${CKPT_DIR}/$2-${UF_TYPE}-all-${ft}-OCT-bs32ep50lr5e-4optadamw-defaulteval-trsub0--${RUN_SUFFIX}/checkpoint-best.pth"
+    fi
+}
+
+nc_setup_job() { # <conda env>
+    date; hostname; pwd
+    module load conda
+    conda activate "$1"
+    MASTER_PORT=$(expr 10000 + $(echo -n ${SLURM_JOBID:-0} | tail -c 4))
+}
+# train_done <task output dir> <epochs>: checkpoint-best.pth exists and log.txt reached the last epoch
+train_done() { [ -f "$1/checkpoint-best.pth" ] && grep -q "\"epoch\": $(($2 - 1))[,}]" "$1/log.txt" 2>/dev/null; }
+# nc_submit <job-name> <done-test (eval'ed)> <sbatch args...>: prints the job id, nothing if skipped
+nc_submit() {
+    local name=$1 done_test=$2
+    shift 2
+    if [ "${RERUN_DONE:-0}" != "1" ] && eval "$done_test"; then echo "[skip] done: $name" >&2; return 0; fi
+    if command -v squeue >/dev/null 2>&1 && squeue -u "${USER:-$(whoami)}" -h -o %j | grep -Fxq -- "$name"; then
+        echo "[skip] queued: $name" >&2; return 0
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then echo "[dry] sbatch --job-name=$name $*" >&2; echo "dry_${name}"; return 0; fi
+    sbatch --parsable --job-name="$name" "$@"
+}
+# dep_flag <job ids...>: --dependency=afterok:<id>:<id> over the non-empty ids, nothing if there are none
+dep_flag() {
+    local ids
+    ids=$(printf ':%s' "$@" | sed 's/::*/:/g; s/:$//')
+    if [ -n "$ids" ]; then echo "--dependency=afterok${ids}"; fi
+}

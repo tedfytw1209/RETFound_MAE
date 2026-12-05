@@ -26,30 +26,24 @@
 # Results: ${RESULTS_ROOT}/NCex/E4/<RUN_ID>/{sanity.csv,config.yaml,examples/,parts/,configs/}
 # ─────────────────────────────────────────────────────────────────────────────
 
-RESULTS_ROOT=/orange/ruogu.fang/tienyuchang/RETfound_XAI_results
-CKPT_DIR=/orange/ruogu.fang/tienyuchang/RETfound_results
-SEG_CKPT=/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth
+source ./NCex_sbatch_common.sh || exit 1   # RESULTS_ROOT CKPT_DIR SEG_CKPT NCEX_MODELS SAIL_EVAL_FLAGS SAIL_SUFFIX ...
 N_PER_CLASS=${N_PER_CLASS:-50}
-MODELS=(SAIL ResNet-50 RETFound EffNet-B4 ViT-B16)
 DATASETS=(UF_DME OCTDL_ERM)
-
-SAIL_FLAGS="--model SMP --finetune ${SEG_CKPT} --input_size 512 --SMPMode fuse --smp_fuse_mode weighted_sum --smp_alpha 0.5 --smp_size_match decoder_to_encoder --fusion_dim 9 --align pre --enc_idx -2 --dec_idx -1 --target_module head --select_index -1 --smp_classifier conv --seg_mask --smp_learnable_alpha"
-SAIL_SUFFIX="fuse-smpweighted_sum-pre-9-fea-2-1-0.5-decoder_to_encoder-conv---seg_mask---smp_learnable_alpha-"
 
 dataset_flags() {
     # $1=dataset tag -> data flags
     case "$1" in
-        UF_DME)    echo "--data_path /orange/ruogu.fang/tienyuchang/OCTRFF_Data/data/UF-cohort/IRB2024_v5_all/split/tune8-eval2/DME_binary_all_split.csv --img_dir /orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/" ;;
+        UF_DME)    echo "--data_path $(SPLIT_DIR= uf_csv DME_binary_all_split) --img_dir ${UF_IMG_DIR}" ;;
         OCTDL_ERM) echo "--data_path /orange/ruogu.fang/tienyuchang/OCTDL/ERM_all.csv --img_dir /orange/ruogu.fang/tienyuchang/OCTDL/" ;;
         *) echo "Unknown dataset $1" >&2; exit 1 ;;
     esac
 }
 
 baseline_resume() {
-    # $1=dataset tag $2=FINETUNED_MODEL -> paper checkpoint (same paths as baseline_multirun_XAI_eval_full.sh / KDD_public_transfer_UF_baselines.sh)
+    # $1=dataset tag $2=model tag $3=FINETUNED_MODEL -> paper checkpoint (same paths as baseline_multirun_XAI_eval_full.sh / KDD_public_transfer_UF_baselines.sh)
     case "$1" in
-        UF_DME)    echo "${CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-$2-OCT-bs16ep50lr5e-4optadamw-defaulteval-trsub0--/checkpoint-best.pth" ;;
-        OCTDL_ERM) echo "${CKPT_DIR}/ERM_all-OCTDL-all-$2-OCT-bs16ep50lr5e-4optadamw-defaulteval--/checkpoint-best.pth" ;;
+        UF_DME)    RUN_SUFFIX= ref_ckpt "$2" DME_binary_all_split ;;
+        OCTDL_ERM) echo "${CKPT_DIR}/ERM_all-OCTDL-all-$3-OCT-bs16ep50lr5e-4optadamw-defaulteval--/checkpoint-best.pth" ;;
     esac
 }
 
@@ -58,14 +52,14 @@ model_flags() {
     case "$1" in
         SAIL)
             case "$2" in
-                UF_DME)    RESUME="${CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-${SEG_CKPT}-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-${SAIL_SUFFIX}/checkpoint-best.pth" ;;
+                UF_DME)    RESUME=$(RUN_SUFFIX= ref_ckpt SAIL DME_binary_all_split) ;;
                 OCTDL_ERM) RESUME="${CKPT_DIR}/ERM_all-OCTDL-all-${SEG_CKPT}-OCT-bs16ep50lr1e-4optadamw-defaulteval-trsub0-${SAIL_SUFFIX}/checkpoint-best.pth" ;;
             esac
-            echo "${SAIL_FLAGS} --resume ${RESUME}" ;;
-        ResNet-50) echo "--model resnet-50 --finetune microsoft/resnet-50 --input_size 224 --resume $(baseline_resume $2 microsoft/resnet-50)" ;;
-        RETFound)  echo "--model RETFound_mae --finetune RETFound_mae_natureOCT --input_size 224 --resume $(baseline_resume $2 RETFound_mae_natureOCT)" ;;
-        EffNet-B4) echo "--model timm_efficientnet-b4 --finetune timm_efficientnet-b4 --input_size 380 --resume $(baseline_resume $2 timm_efficientnet-b4)" ;;
-        ViT-B16)   echo "--model vit-base-patch16-224 --finetune google/vit-base-patch16-224-in21k --input_size 224 --resume $(baseline_resume $2 google/vit-base-patch16-224-in21k)" ;;
+            echo "${SAIL_EVAL_FLAGS} --resume ${RESUME}" ;;
+        ResNet-50|RETFound|EffNet-B4|ViT-B16)
+            local MODEL FINETUNED_MODEL INPUT_SIZE   # the caller's MODEL loop variable stays
+            read -r MODEL FINETUNED_MODEL INPUT_SIZE <<< "$(baseline_spec $1)"
+            echo "--model ${MODEL} --finetune ${FINETUNED_MODEL} --input_size ${INPUT_SIZE} --resume $(baseline_resume $2 $1 ${FINETUNED_MODEL})" ;;
         *) echo "Unknown model $1" >&2; exit 1 ;;
     esac
 }
@@ -86,7 +80,7 @@ if [ "${STAGE}" == "check" ]; then
         for P in "$(flag_value "${DFLAGS}" --data_path)" "$(flag_value "${DFLAGS}" --img_dir)"; do
             if [ -e "${P}" ]; then echo "OK      ${DATASET} data ${P}"; else echo "MISSING ${DATASET} data ${P}"; N_MISSING=$((N_MISSING + 1)); fi
         done
-        for MODEL in "${MODELS[@]}"; do
+        for MODEL in "${NCEX_MODELS[@]}"; do
             P=$(flag_value "$(model_flags ${MODEL} ${DATASET})" --resume)
             if [ -f "${P}" ]; then echo "OK      ${MODEL}/${DATASET} ${P}"; else echo "MISSING ${MODEL}/${DATASET} ${P}"; N_MISSING=$((N_MISSING + 1)); fi
         done
@@ -106,7 +100,7 @@ if [ -z "${STAGE}" ]; then
     done
     RUN_JOBS=""
     for DATASET in "${DATASETS[@]}"; do
-        for MODEL in "${MODELS[@]}"; do
+        for MODEL in "${NCEX_MODELS[@]}"; do
             JID=$(sbatch --parsable --job-name=NCex_E4_${MODEL}_${DATASET} --dependency=afterok${SAMPLE_JOBS} "$0" run ${MODEL} ${DATASET} ${RUN_ID})
             RUN_JOBS="${RUN_JOBS}:${JID}"
         done
@@ -115,9 +109,7 @@ if [ -z "${STAGE}" ]; then
     exit 0
 fi
 
-date;hostname;pwd
-module load conda
-conda activate octxai
+nc_setup_job octxai
 
 case "${STAGE}" in
     samples)

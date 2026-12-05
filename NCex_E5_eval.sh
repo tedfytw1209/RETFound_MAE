@@ -23,15 +23,13 @@
 
 RUN_ID=${1:-E5_v3}
 MODEL_TAG=$2
-RESULTS_ROOT=/orange/ruogu.fang/tienyuchang/RETfound_XAI_results
-SEG_CKPT=/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth
+source ./NCex_sbatch_common.sh || exit 1   # RESULTS_ROOT NCEX_MODELS SAIL_EVAL_FLAGS baseline_spec ...
 CKPT_OUT=${RESULTS_ROOT}/NCex/E5/${RUN_ID}/checkpoints
-MODELS=(SAIL ResNet-50 RETFound EffNet-B4 ViT-B16)
 COMMON="--run_id ${RUN_ID} --results_root ${RESULTS_ROOT} --modality OCT --nb_classes 2 --disease_class 1 --batch_size 8 --num_workers 8"
 
 if [ -z "${MODEL_TAG}" ]; then
     JOBS=""
-    for MODEL in "${MODELS[@]}"; do
+    for MODEL in "${NCEX_MODELS[@]}"; do
         JID=$(sbatch --parsable --job-name=NCex_E5_eval_${MODEL} "$0" ${RUN_ID} ${MODEL})
         JOBS="${JOBS}:${JID}"
     done
@@ -39,17 +37,14 @@ if [ -z "${MODEL_TAG}" ]; then
     exit 0
 fi
 
-date;hostname;pwd
-module load conda
-conda activate octxai
+nc_setup_job octxai
 
 RESUME="--resume ${CKPT_OUT}/NCex_E5-${MODEL_TAG}/checkpoint-best.pth"
 case "${MODEL_TAG}" in
-    SAIL)      FLAGS="--model SMP --finetune ${SEG_CKPT} --input_size 512 --SMPMode fuse --smp_fuse_mode weighted_sum --smp_alpha 0.5 --smp_size_match decoder_to_encoder --fusion_dim 9 --align pre --enc_idx -2 --dec_idx -1 --target_module head --select_index -1 --smp_classifier conv --seg_mask --smp_learnable_alpha ${RESUME}" ;;
-    ResNet-50) FLAGS="--model resnet-50 --finetune microsoft/resnet-50 --input_size 224 ${RESUME}" ;;
-    RETFound)  FLAGS="--model RETFound_mae --finetune RETFound_mae_natureOCT --input_size 224 ${RESUME}" ;;
-    EffNet-B4) FLAGS="--model timm_efficientnet-b4 --finetune timm_efficientnet-b4 --input_size 380 ${RESUME}" ;;
-    ViT-B16)   FLAGS="--model vit-base-patch16-224 --finetune google/vit-base-patch16-224-in21k --input_size 224 ${RESUME}" ;;
+    SAIL) FLAGS="${SAIL_EVAL_FLAGS} ${RESUME}" ;;
+    ResNet-50|RETFound|EffNet-B4|ViT-B16)
+        read -r MODEL FINETUNED_MODEL INPUT_SIZE <<< "$(baseline_spec ${MODEL_TAG})"
+        FLAGS="--model ${MODEL} --finetune ${FINETUNED_MODEL} --input_size ${INPUT_SIZE} ${RESUME}" ;;
     merge)
         python NCex_E5_eval.py --mode merge ${COMMON}
         exit 0 ;;

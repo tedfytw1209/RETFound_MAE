@@ -30,16 +30,11 @@ case "${MARKER_REGION}" in
     background) MARGIN_PX=5 ;;   # E5 v1 margin from the retina
     *) echo "Unknown marker region ${MARKER_REGION} (retina|background)"; exit 1 ;;
 esac
-RESULTS_ROOT=/orange/ruogu.fang/tienyuchang/RETfound_XAI_results
-SEG_CKPT=/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth
-DATA_CSV=/orange/ruogu.fang/tienyuchang/OCTRFF_Data/data/UF-cohort/IRB2024_v5_all/split/tune8-eval2/DME_binary_all_split.csv
-IMG_DIR=/orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/
-THICKNESS_DIR=/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/Data/
-THICKNESS_CSV=/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/thickness_map.csv
+source ./NCex_sbatch_common.sh || exit 1   # RESULTS_ROOT SEG_CKPT THICKNESS_DIR THICKNESS_CSV UF_IMG_DIR uf_csv ...
+DATA_CSV=$(SPLIT_DIR= uf_csv DME_binary_all_split)
+IMG_DIR=${UF_IMG_DIR}
 
-date;hostname;pwd
-module load conda
-conda activate octxai
+nc_setup_job octxai
 
 python NCex_E5_make_data.py --run_id ${RUN_ID} --results_root ${RESULTS_ROOT} \
     --data_path ${DATA_CSV} --img_dir ${IMG_DIR} --modality OCT --nb_classes 2 --disease_class 1 \
