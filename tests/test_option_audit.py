@@ -95,6 +95,15 @@ def test_return_seg_needs_fuse_mode(mode):
         model(torch.randn(1, 3, 64, 64), return_seg=True)
 
 
+def test_return_seg_carries_grad_to_encoder_and_decoder():
+    model = tiny_sail().train()
+    _, seg = model(torch.randn(2, 3, 64, 64), return_seg=True)
+    (seg * torch.randn_like(seg)).sum().backward()   # random weights: softmax makes seg.sum() constant
+    for prefix in ('seg_model.encoder.', 'seg_model.decoder.'):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0
+                   for n, p in model.named_parameters() if n.startswith(prefix))
+
+
 # --- Task 2: head-based --fix_extractor and --frozen_eval (util/freeze.py) ---
 
 
