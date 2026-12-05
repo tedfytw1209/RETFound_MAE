@@ -826,3 +826,23 @@ def test_submit_all_seeds_merge_is_its_own_job_after_a_queued_default_merge():
     assert ':777 ' in merge[0] and 'dry_NCex_E6_metrics_SAIL_segloss0.3_test_s1952_R' in merge[0]
     agg = [l for l in dry if 'NCex_E6_eval.sh R aggregate' in l]
     assert len(agg) == 1 and '--dependency=afterok:dry_NCex_E6_merge_seeds_R ' in agg[0]
+
+
+def test_submit_all_resubmits_a_dead_merge_and_the_select_queued_behind_it():
+    # merge 777 is dead (an upstream metrics job failed); select 778 still waits on it with reason Dependency
+    queue = ('squeue(){ case "$*" in '
+             '*"-n NCex_E6_merge_R -t PD -o %i %r") echo "777 DependencyNeverSatisfied" ;; '
+             '*"-n NCex_E6_merge_R -t PD -o %i") echo 777 ;; '
+             '*"-n NCex_E6_select_R -t PD -o %i %r") echo "778 Dependency" ;; '
+             '*"-n NCex_E6_select_R -t PD -o %i") echo 778 ;; '
+             '*%j) echo NCex_E6_merge_R; echo NCex_E6_select_R ;; esac; }; export -f squeue; ')
+    out = subprocess.run(['bash', '-c', NCEX_STUBS + queue + 'bash NC_submit_all.sh default'], cwd=REPO, text=True,
+                         capture_output=True, check=True,
+                         env=_ncex_env(DRY_RUN='1', RESULTS_ROOT_OVERRIDE='/nonexistent', E6_RUN_ID='R', EXPS='E6',
+                                       LAMBDAS='1'))
+    err = out.stderr.splitlines()
+    assert '[dry] scancel 777' in err and '[dry] scancel 778' in err
+    assert '[cancel] NCex_E6_select_R: 778 (upstream resubmitted)' in err
+    sel = [l for l in err if l.startswith('[dry] sbatch --job-name=NCex_E6_select_R ')]
+    assert len(sel) == 1 and '--dependency=afterok:dry_NCex_E6_merge_R ' in sel[0]
+    assert any(l.startswith('[dry] sbatch --job-name=NCex_E6_merge_R ') for l in err)

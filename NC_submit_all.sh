@@ -34,7 +34,9 @@
 #              at once); NCex_E5_<stage>[_<model>]_<E5 id>. A job queued under its name is not submitted again; its
 #              queued id still feeds the dependencies downstream.
 #   dead jobs  a job of that name PENDING with reason DependencyNeverSatisfied (an upstream job failed) can never run:
-#              it is scancel'ed (DRY_RUN: [dry] scancel <ids>) and submitted again. Nothing else is cancelled.
+#              it is scancel'ed (DRY_RUN: [dry] scancel <ids>) and submitted again.
+#   stale jobs a PENDING job of that name whose upstream job was (re)submitted by this call still waits on the old
+#              upstream copy: it is scancel'ed the same way and submitted again. Nothing else (no running job) is cancelled.
 #   done-tests train: train_done <ckpt dir><RUN_SUFFIX> <epochs>; metrics: the part CSV exists; merge: the merged CSV
 #              is newer than every part; select / aggregate: their output is newer than anatomy.csv; xai: the marker
 #              <E6 dir>/xai/done/<model>_<variant>_<dataset><RUN_SUFFIX>_<xai> that NCex_E6_eval.sh touches when the
@@ -104,37 +106,51 @@ seed_env "" || exit 1   # back to the original seed
 
 # ── submission helpers ──
 TALLY=$(mktemp) || exit 1
-trap 'rm -f "${TALLY}"' EXIT
+FRESH=$(mktemp) || exit 1   # ids submitted by this call (submit runs in a subshell, so a file)
+trap 'rm -f "${TALLY}" "${FRESH}"' EXIT
 # submit <job-name> <done-test> <upstream ids> <sbatch args...>: nc_submit with --dependency=afterok on the non-empty
 # upstream ids (dep_flag); with any upstream id the done-test is dropped. Prints the job id: the new one, the queued
 # one(s) when a job of that name is already queued, nothing when done. Fails when sbatch fails.
 submit() {
-    local name=$1 done_test=$2 dep jid log rc dead
-    dep=$(dep_flag $3)
+    local name=$1 done_test=$2 ups=$3 dep jid log rc cancel="" ids u
+    dep=$(dep_flag ${ups})
     shift 3
     [ -n "${dep}" ] && done_test=""
-    # a pending job of this name whose dependency can never be satisfied (an upstream job failed) never runs: cancel it
     if command -v squeue >/dev/null 2>&1; then
-        dead=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -t PD -o '%i %r' 2>/dev/null |
+        # a pending job of this name whose dependency can never be satisfied (an upstream job failed) never runs
+        ids=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -t PD -o '%i %r' 2>/dev/null |
             awk '$2=="DependencyNeverSatisfied"{print $1}' | tr '\n' ' ')
-        dead=${dead% }
-        if [ -n "${dead}" ]; then
-            if [ "${DRY_RUN:-0}" = "1" ]; then
-                echo "[dry] scancel ${dead}" >&2
-            else
-                scancel ${dead} || { echo "[error] scancel failed: ${name} (${dead})" >&2; return 1; }
+        ids=${ids% }
+        [ -n "${ids}" ] && { cancel="${ids}"; echo "[cancel] ${name}: ${ids} (DependencyNeverSatisfied)" >&2; }
+        # a pending job of this name still waits on the old copy of an upstream job resubmitted in this call (e.g. one
+        # just cancelled above, whose dependants show reason Dependency for a while): it would never see the new one
+        for u in ${ups}; do
+            if grep -Fxq -- "$u" "${FRESH}"; then
+                ids=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -t PD -o %i 2>/dev/null |
+                    grep -Fxv -f <(printf '%s\n' ${cancel} '') | tr '\n' ' ')   # not the dead ones again
+                ids=${ids% }
+                [ -n "${ids}" ] && { cancel="${cancel} ${ids}"; echo "[cancel] ${name}: ${ids} (upstream resubmitted)" >&2; }
+                break
             fi
-            echo "[cancel] ${name}: ${dead} (DependencyNeverSatisfied)" >&2
+        done
+        cancel=$(printf '%s\n' ${cancel} | sort -u | tr '\n' ' '); cancel=${cancel% }
+        if [ -n "${cancel}" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                echo "[dry] scancel ${cancel}" >&2
+            else
+                scancel ${cancel} || { echo "[error] scancel failed: ${name} (${cancel})" >&2; return 1; }
+            fi
         fi
     fi
     log=$(mktemp) || return 1
-    # DRY_RUN cancels nothing, so nc_submit (in this subshell) must not count the dead jobs as queued
-    jid=$([ -n "${dead}" ] && [ "${DRY_RUN:-0}" = "1" ] && squeue() { :; }
+    # DRY_RUN cancels nothing, so nc_submit (in this subshell) must not count the cancelled jobs as queued
+    jid=$([ -n "${cancel}" ] && [ "${DRY_RUN:-0}" = "1" ] && squeue() { :; }
           nc_submit "${name}" "${done_test}" ${dep} "$@" 2>"${log}"); rc=$?
     cat "${log}" >&2
     if [ ${rc} -ne 0 ]; then rm -f "${log}"; return 1; fi
     if [ -n "${jid}" ]; then
         echo submitted >> "${TALLY}"
+        echo "${jid}" >> "${FRESH}"
     elif grep -q '^\[skip\] queued' "${log}"; then
         echo queued >> "${TALLY}"
         jid=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -o %i 2>/dev/null | tr '\n' ' ')
