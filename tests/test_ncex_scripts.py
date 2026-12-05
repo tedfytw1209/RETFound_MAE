@@ -355,7 +355,11 @@ def parse_train_argv(cmd):
 def e6_ckpt_path(cmd):
     """Where the main writes checkpoint-best.pth: os.path.join(output_dir, task, model_add_dir, 'checkpoint-best.pth')
     with the seed suffix inserted before the task's trailing '/' (util.multiseed.apply_seed_suffix, called in both
-    mains' __main__); model_add_dir is '' without --bootstrap_runs / --CV."""
+    mains' __main__); model_add_dir is '' without --bootstrap_runs / --CV.
+    Mirrors: main_finetune.py `args.task = apply_seed_suffix(...)` in __main__, model_add_dir in main() and
+    misc.save_model / the checkpoint-best.pth reload `os.path.join(args.output_dir, args.task, model_add_dir, ...)`;
+    main_finetune_smp.py the same apply_seed_suffix line and `os.path.join(args.output_dir, args.task,
+    'checkpoint-best.pth')`; util/misc.py save_model `os.path.join(args.output_dir, args.task, add_dir, ...)`."""
     from util.multiseed import apply_seed_suffix
     parser, args = parse_train_argv(cmd)
     assert not args.bootstrap_runs and not getattr(args, 'CV', False)  # main_finetune_smp.py has no --CV
@@ -430,36 +434,93 @@ def test_e6_train_seed_42_is_the_original_run():
     assert e6_train('SAIL', 'frozen', SEED='42') == e6_train('SAIL', 'frozen')
 
 
-@pytest.mark.parametrize('model,variant,env,want', [
-    ('SAIL', 'frozen', {}, 'NCex_E6-SAIL-frozen-DME_binary_all_split'),
-    ('SAIL', 'segloss0.3', {'SEED': '1952'}, 'NCex_E6-SAIL-segloss0.3-DME_binary_all_split-s1952'),
-    ('EffNet-B4', 'frozen', {'SEED': '1952'}, 'NCex_E6-EffNet-B4-frozen-DME_binary_all_split-s1952'),
-    ('ViT-B16', 'frozen', {'SEED': '7', 'SEED_MODE': 'train'}, 'NCex_E6-ViT-B16-frozen-DME_binary_all_split-seed7'),
-    ('SAIL', 'frozen', {'SEED': '7', 'SEED_MODE': 'train'}, 'NCex_E6-SAIL-frozen-DME_binary_all_split-seed7'),
-])
-def test_e6_train_checkpoint_layout(model, variant, env, want):
-    """Pins the layout documented in the script header (the E6 eval rebuilds it):
+LAYOUT_CASES = [
+    ('SAIL', 'frozen', 'DME_binary_all_split', {}, 'NCex_E6-SAIL-frozen-DME_binary_all_split'),
+    ('SAIL', 'segloss0.3', 'DME_binary_all_split', {'SEED': '1952'},
+     'NCex_E6-SAIL-segloss0.3-DME_binary_all_split-s1952'),
+    ('EffNet-B4', 'frozen', 'DME_binary_all_split', {'SEED': '1952'}, 'NCex_E6-EffNet-B4-frozen-DME_binary_all_split-s1952'),
+    ('ViT-B16', 'frozen', 'DME_binary_all_split', {'SEED': '7', 'SEED_MODE': 'train'},
+     'NCex_E6-ViT-B16-frozen-DME_binary_all_split-seed7'),
+    ('SAIL', 'frozen', 'DME_binary_all_split', {'SEED': '7', 'SEED_MODE': 'train'},
+     'NCex_E6-SAIL-frozen-DME_binary_all_split-seed7'),
+    ('RETFound', 'full', 'AMD_binary_all_split', {'SEED': '42'}, 'NCex_E6-RETFound-full-AMD_binary_all_split'),
+]
+
+
+@pytest.mark.parametrize('model,variant,dataset,env,want', LAYOUT_CASES)
+def test_e6_train_checkpoint_layout(model, variant, dataset, env, want):
+    """Pins the layout documented in the script header (the E6 eval rebuilds it with e6_ckpt_dir):
     ${RESULTS_ROOT}/NCex/E6/<RUN_ID>/checkpoints/NCex_E6-<MODEL>-<VARIANT>-<DATASET><RUN_SUFFIX>/checkpoint-best.pth"""
-    assert e6_ckpt_path(e6_train(model, variant, **env)) == f'{E6_CKPT_OUT}/{want}/checkpoint-best.pth'
-    suffix = common_out('source ./multiseed_env.sh >/dev/null && echo "x${RUN_SUFFIX}"', **env)[1:]
-    assert want.endswith('DME_binary_all_split' + suffix)
+    cmds = ncex_dry_run('NCex_E6_train.sh', 'R', model, variant, dataset, **env)
+    got = e6_ckpt_path(cmds[-1])  # where the main writes, from the parsed argv + apply_seed_suffix
+    assert got == f'{E6_CKPT_OUT}/{want}/checkpoint-best.pth'
+    helper = common_out(f'source ./multiseed_env.sh >/dev/null && e6_ckpt_dir R {model} {variant} {dataset}', **env)
+    assert helper + '/checkpoint-best.pth' == got
 
 
-@pytest.mark.parametrize('args,msg', [
-    (('ResNet-50', 'segloss1'), 'SAIL only'),
-    (('SAIL', 'seglossX'), 'Bad seg-loss weight'),
-    (('SAIL', 'segloss'), 'Bad seg-loss weight'),
-    (('SAIL', 'segloss0'), 'Bad seg-loss weight'),
-    (('SAIL', 'segloss0.0'), 'Bad seg-loss weight'),
-    (('SAIL', 'segloss-1'), 'Bad seg-loss weight'),
-    (('SAIL', 'nonsense'), 'Unknown variant'),
-    (('VGG', 'frozen'), 'Unknown model'),
-    (('SAIL',), 'usage'),
+def test_e6_path_helpers():
+    assert common_out('e6_ckpt_root R') == E6_CKPT_OUT
+    assert common_out('e6_ckpt_root R', RESULTS_ROOT_OVERRIDE='/tmp/r') == '/tmp/r/NCex/E6/R/checkpoints'
+    assert common_out('e6_task SAIL segloss0.3 DME_binary_all_split') == 'NCex_E6-SAIL-segloss0.3-DME_binary_all_split'
+    assert common_out('e6_ckpt_dir R SAIL frozen D') == f'{E6_CKPT_OUT}/NCex_E6-SAIL-frozen-D'
+    assert common_out('e6_ckpt_dir R SAIL frozen D', RUN_SUFFIX='-s7') == f'{E6_CKPT_OUT}/NCex_E6-SAIL-frozen-D-s7'
+
+
+@pytest.mark.parametrize('lam,ok', [(l, True) for l in ('0.1', '0.3', '1', '3', '10', '2.5', '0.05', '100')] +
+                         [(l, False) for l in ('.3', '0.30', '1.0', '01', '1e-1', '0', '0.0', '00', '-1', '', 'X',
+                                               '1.', '0.3 ', '+1')])
+def test_lambda_ok(lam, ok):
+    assert (common(f'lambda_ok {shlex.quote(lam)}').returncode == 0) == ok
+
+
+@pytest.mark.parametrize('model,variant,msg', [
+    ('SAIL', 'frozen', None), ('SAIL', 'full', None), ('SAIL', 'segloss0.3', None), ('SAIL', 'segloss2.5', None),
+    *[(m, v, None) for m in SPECS for v in ('frozen', 'full')],
+    ('ResNet-50', 'segloss1', 'SAIL only'), ('ViT-B16', 'segloss.3', 'SAIL only'),
+    ('SAIL', 'segloss.3', 'Bad seg-loss weight'), ('SAIL', 'segloss', 'Bad seg-loss weight'),
+    ('SAIL', 'nonsense', 'Unknown variant'), ('SAIL', 'Frozen', 'Unknown variant'),
+    ('VGG', 'frozen', 'Unknown model'), ('sail', 'frozen', 'Unknown model'), ('', 'frozen', 'Unknown model'),
 ])
-def test_e6_train_rejects_bad_arguments(args, msg):
-    out = ncex_run('NCex_E6_train.sh', 'R', *args)
+def test_e6_variant_ok(model, variant, msg):
+    out = common(f'e6_variant_ok {shlex.quote(model)} {shlex.quote(variant)}')
+    assert out.stdout == ''
+    if msg is None:
+        assert out.returncode == 0 and out.stderr == ''
+    else:
+        assert out.returncode != 0 and msg in out.stderr
+
+
+def test_nc_name_ok():
+    for name in ('R', 'E6_v1', 'run-2.b', 'DME_binary_all_split'):
+        assert common(f'nc_name_ok RUN_ID {name}').returncode == 0
+    for name in ('', 'a b', 'a/b', '../x', 'x;y', '$x'):
+        out = common(f'nc_name_ok RUN_ID {shlex.quote(name)}')
+        assert out.returncode != 0 and 'Bad RUN_ID' in out.stderr
+
+
+@pytest.mark.parametrize('argv,msg', [
+    (('R', 'ResNet-50', 'segloss1'), 'SAIL only'),
+    (('R', 'SAIL', 'seglossX'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss0'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss0.0'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss-1'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss.3'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss0.30'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'segloss1.0'), 'Bad seg-loss weight'),
+    (('R', 'SAIL', 'nonsense'), 'Unknown variant'),
+    (('R', 'VGG', 'frozen'), 'Unknown model'),
+    (('R', 'SAIL'), 'usage'),
+    (('a b', 'SAIL', 'frozen'), 'Bad RUN_ID'),
+    (('../R', 'SAIL', 'frozen'), 'Bad RUN_ID'),
+    (('R', 'SAIL', 'frozen', 'DME binary'), 'Bad DATASET'),
+    (('R', 'SAIL', 'frozen', '../DME_binary_all_split'), 'Bad DATASET'),
+    (('R', 'SAIL', 'frozen', 'AMD_all_split'), 'is not binary'),
+])
+def test_e6_train_rejects_bad_arguments(argv, msg):
+    out = ncex_run('NCex_E6_train.sh', *argv)
     assert out.returncode != 0 and msg in out.stderr
-    assert not any(l.startswith(('CMD torchrun', 'CMD conda')) for l in out.stdout.splitlines())
+    assert not any(l.startswith(('CMD torchrun', 'CMD conda', 'CMD module')) for l in out.stdout.splitlines())
 
 
 def test_e6_train_rejects_a_bad_seed_mode():

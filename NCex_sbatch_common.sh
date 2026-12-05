@@ -34,6 +34,38 @@ baseline_spec() { # <tag> -> "<MODEL> <FINETUNED_MODEL> <INPUT_SIZE>" (native in
     esac
 }
 
+# --- E6 (anatomy retention after Stage II): argument checks and checkpoint layout, shared by NCex_E6_train.sh, the
+# E6 eval and NC_submit_all.sh (which can run the checks on the login node, before anything is submitted)
+# nc_name_ok <what> <value>: a run id / dataset name usable in a path and a job name
+nc_name_ok() {
+    [[ "$2" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Bad $1 '$2' (allowed: letters, digits, . _ -)" >&2; return 1; }
+}
+# lambda_ok <lambda>: a positive decimal written canonically (0.1 0.3 1 2.5 10; not .3 0.30 1.0 01 1e-1 0 -1), so a
+# seg-loss weight has exactly one spelling and one run / checkpoint name
+lambda_ok() { [[ "$1" =~ ^(0|[1-9][0-9]*)(\.[0-9]*[1-9])?$ ]] && [ "$1" != "0" ]; }
+# e6_variant_ok <MODEL> <VARIANT>: MODEL in NCEX_MODELS; VARIANT full | frozen | segloss<lambda> (SAIL only, lambda_ok)
+e6_variant_ok() {
+    case " ${NCEX_MODELS[*]} " in
+        *" $1 "*) ;;
+        *) echo "Unknown model '$1' (${NCEX_MODELS[*]})" >&2; return 1 ;;
+    esac
+    case "$2" in
+        full|frozen) ;;
+        segloss*)
+            [ "$1" = "SAIL" ] || { echo "segloss<lambda> is SAIL only (got $1)" >&2; return 1; }
+            lambda_ok "${2#segloss}" || {
+                echo "Bad seg-loss weight in $2 (segloss<lambda>, lambda > 0 written canonically: 0.3 1 2.5, not .3 0.30 1.0)" >&2
+                return 1; } ;;
+        *) echo "Unknown variant '$2' (full|frozen|segloss<lambda>)" >&2; return 1 ;;
+    esac
+}
+# Checkpoint of one E6 training run: $(e6_ckpt_dir ...)/checkpoint-best.pth. The train script passes
+# --task "$(e6_task ...)/" --output_dir "$(e6_ckpt_root ...)"; the main appends RUN_SUFFIX (util/multiseed.py
+# apply_seed_suffix, before the trailing /) and writes to output_dir/task/
+e6_ckpt_root() { echo "${RESULTS_ROOT}/NCex/E6/$1/checkpoints"; }                       # <RUN_ID>
+e6_task()      { echo "NCex_E6-$1-$2-$3"; }                                             # <MODEL> <VARIANT> <DATASET>
+e6_ckpt_dir()  { echo "$(e6_ckpt_root "$1")/$(e6_task "$2" "$3" "$4")${RUN_SUFFIX}"; }  # <RUN_ID> <MODEL> <VARIANT> <DATASET>; RUN_SUFFIX: multiseed_env.sh
+
 # Reference ("full", paper recipe) checkpoints. Two layouts (plan section 0, A10):
 #   original run (RUN_SUFFIX empty): the paper runs read by NCex_E4_sanity.sh
 #   multi-seed run: multiseed_run_all.sh smp_run / base_run + RUN_SUFFIX
