@@ -1088,6 +1088,8 @@ if __name__ == '__main__':
     if args.seg_distill_weight > 0:
         if not args.model.startswith('SMP') or args.SMPMode != 'fuse':
             raise ValueError('--seg_distill_weight needs --model SMP --SMPMode fuse')
+        if args.fix_extractor:  # only the fusion head trains, and it does not feed the seg output
+            raise ValueError('--seg_distill_weight has no effect with --fix_extractor')
         if not (args.seg_teacher_ckpt or args.finetune):
             raise ValueError('--seg_distill_weight needs a Stage-I checkpoint (--seg_teacher_ckpt or --finetune)')
     # non-original seeds get a -s<k> / -seed<k> suffix: output dir and wandb run name both follow args.task
