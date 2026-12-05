@@ -15,8 +15,9 @@ from PIL import Image
 smp = pytest.importorskip('segmentation_models_pytorch')
 import NCex_E6_eval as e6
 from NCex_E5_make_data import LayerLoader
-from NCex_E6_eval import (dice, layer_dice, linear_cka, select_lambda, gt_to_input_grid, batch_metrics,
-                          aggregate_cka, aggregate_seeds, lambda_grid, CSV_COLUMNS, CKA_COLS, CKA_LAYERS)
+from NCex_E6_eval import (dice, layer_dice, linear_cka, debiased_cka, select_lambda, gt_to_input_grid, batch_metrics,
+                          aggregate_cka, aggregate_seeds, lambda_grid, RowDataset, CSV_COLUMNS, CKA_COLS, DCKA_COLS,
+                          CKA_LAYERS)
 from test_option_audit import tiny_sail
 from util.datasets import build_transform
 from util.multiseed import base_name
@@ -51,6 +52,40 @@ def test_linear_cka():
     assert linear_cka(x, torch.randn(200, 16)) < 0.3
     assert linear_cka(x, torch.randn(200, 8)) < 0.3                       # different widths are fine
     assert linear_cka(x + 5.0, x) == pytest.approx(1.0, abs=1e-6)         # centred
+
+
+def test_debiased_cka():
+    torch.manual_seed(0)
+    x = torch.randn(200, 2048)
+    y = torch.randn(200, 2048)                                            # independent, D >> N
+    assert debiased_cka(x, x) == pytest.approx(1.0, abs=1e-6)
+    assert linear_cka(x, y) > 0.5                                         # the bias dCKA removes
+    assert abs(debiased_cka(x, y)) < 0.1
+    a = torch.randn(50, 16)
+    b = a @ torch.randn(16, 16) + torch.randn(50, 16)
+    q, _ = torch.linalg.qr(torch.randn(16, 16))
+    assert debiased_cka(a, a @ q * 3.0) == pytest.approx(1.0, abs=1e-6)
+    assert debiased_cka(a, b @ q * 0.2) == pytest.approx(debiased_cka(a, b), abs=1e-6)  # float32 b @ q
+    assert np.isnan(debiased_cka(a[:3], b[:3]))                           # n < 4
+    assert np.isnan(debiased_cka(torch.zeros(10, 4), b[:10]))             # zero denominator
+
+
+def test_cka_is_over_all_images_not_a_mean_of_batches():
+    torch.manual_seed(0)
+    x = torch.randn(30, 8) + torch.arange(30.)[:, None] * 0.3
+    y = x @ torch.randn(8, 8) + 0.5 * torch.randn(30, 8)
+    agg = aggregate_cka({k: list(x.split(4)) for k in CKA_LAYERS}, {k: list(y.split(4)) for k in CKA_LAYERS})
+    for col, dcol in zip(CKA_COLS, DCKA_COLS):
+        assert agg[col] == pytest.approx(linear_cka(x, y), abs=1e-12)
+        assert agg[dcol] == pytest.approx(debiased_cka(x, y), abs=1e-12)
+    per_batch = np.mean([linear_cka(a, b) for a, b in zip(x.split(5), y.split(5))])
+    assert abs(agg[CKA_COLS[0]] - per_batch) > 0.05
+
+
+def test_csv_column_order():
+    assert CSV_COLUMNS == ['model', 'variant', 'dataset', 'split', 'split_seed', 'seed', 'run', 'auroc', 'acc',
+                           'retina_dice_gt', 'layer_dice_gt', 'dice_vs_stage1', 'cka_enc-2', 'cka_enc-1',
+                           'dcka_enc-2', 'dcka_enc-1', 'n_images', 'n_gt', 'resume']
 
 
 def test_select_lambda():
@@ -141,14 +176,17 @@ def frozen_pair():
 
 
 def test_stage1_against_itself_is_perfect():
+    torch.manual_seed(0)
     teacher = logit_unet()
     x = torch.randn(6, 3, 64, 64)
     gts = [None] * 6
     out = batch_metrics(teacher, teacher, None, x, gts, 9)
     assert out['logits'] is None
-    assert all(m['dice_vs_stage1'] == 1.0 for m in out['per_image'] if not np.isnan(m['dice_vs_stage1']))
+    dices = [m['dice_vs_stage1'] for m in out['per_image']]
+    assert not all(np.isnan(dices))
+    assert all(d == 1.0 for d in dices if not np.isnan(d))
     cka = aggregate_cka({k: [out['feat_t'][k]] for k in CKA_LAYERS}, {k: [out['feat_s'][k]] for k in CKA_LAYERS})
-    assert set(cka) == set(CKA_COLS) and all(v == pytest.approx(1.0, abs=1e-6) for v in cka.values())
+    assert set(cka) == set(CKA_COLS + DCKA_COLS) and all(v == pytest.approx(1.0, abs=1e-6) for v in cka.values())
 
 
 def test_sail_frozen_is_perfect_and_perturbed_is_not():
@@ -156,6 +194,7 @@ def test_sail_frozen_is_perfect_and_perturbed_is_not():
     x = torch.randn(6, 3, 64, 64)
     out = batch_metrics(teacher, model.seg_model, model, x, [None] * 6, 9)
     assert out['logits'].shape == (6, 2)
+    assert len(model.seg_model.encoder._forward_hooks) == 0 and len(teacher.encoder._forward_hooks) == 0
     torch.testing.assert_close(out['logits'], model(x))                     # same logits as a plain forward
     assert torch.equal(out['pred_s'], out['pred_t'])
     assert all(m['dice_vs_stage1'] == 1.0 for m in out['per_image'])
@@ -168,7 +207,7 @@ def test_sail_frozen_is_perfect_and_perturbed_is_not():
     out = batch_metrics(teacher, model.seg_model, model, x, [None] * 6, 9)
     assert np.nanmean([m['dice_vs_stage1'] for m in out['per_image']]) < 1.0
     cka = aggregate_cka({k: [out['feat_t'][k]] for k in CKA_LAYERS}, {k: [out['feat_s'][k]] for k in CKA_LAYERS})
-    assert all(v < 0.999 for v in cka.values())
+    assert all(cka[c] < 0.999 for c in CKA_COLS)
 
 
 def test_gt_metrics_and_baseline():
@@ -183,6 +222,23 @@ def test_gt_metrics_and_baseline():
     base = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(3, 2))
     out = batch_metrics(teacher, None, base, x, [None, None], 9)
     assert out['logits'].shape == (2, 2) and out['per_image'] == [{}, {}] and out['pred_s'] is None
+
+
+def test_row_dataset_gt_lines_up_with_input(tmp_path):
+    """RowDataset: the GT from LayerLoader (public layout, <stem>.npy) lands on the same pixels as the image."""
+    h, w, size = 300, 500, 512
+    yy, xx = np.mgrid[0:h, 0:w]
+    labels = ((yy * 13 // h + xx * 17 // w) % 2 * 7).astype(np.uint8)
+    Image.fromarray(np.repeat((labels > 0)[..., None] * 200, 3, axis=2).astype(np.uint8)).save(tmp_path / 'a.png')
+    np.save(tmp_path / 'a.npy', labels)
+    rows = pd.DataFrame({'OCT': ['a.png'], 'class_idx': [1]})
+    loader = LayerLoader(argparse.Namespace(thickness_dir=str(tmp_path), thickness_csv='', data_path='public.csv'))
+    ds = RowDataset(rows, 'OCT', str(tmp_path), build_transform('test', argparse.Namespace(input_size=size)),
+                    loader, size)
+    x, label, i, gt, has_gt = ds[0]
+    assert has_gt and label == 1 and i == 0 and gt.shape == (size, size)
+    fg = (x[0] * 0.229 + 0.485).numpy() * 255.0 > 100
+    assert ((gt.numpy() > 0) != fg).mean() < 0.002
 
 
 # ----------------------------------------------------------------------------- end-to-end run (synthetic data)
@@ -264,6 +320,28 @@ def test_run_stage1_and_sail_frozen(e6_env, monkeypatch):
     assert not (out / 'examples' / 'NCex_E6-SAIL-frozen-DME-s1952-val.png').exists()   # examples: test split only
 
 
+def test_run_cka_spans_batches(e6_env, monkeypatch):
+    """batch_size 4 over 6 images: the CSV CKA equals CKA on features of all images computed in one batch."""
+    tmp, csv, img_dir, th_dir = e6_env
+    write_masks(th_dir, 8)
+    model, teacher = frozen_pair()
+    with torch.no_grad():
+        for p in model.seg_model.encoder.parameters():
+            p.add_(torch.randn_like(p) * 0.3 * (p.std() if p.numel() > 1 else 1.0))
+    patch_models(monkeypatch, model, teacher)
+    e6.main(e6_argv(tmp, csv, img_dir, th_dir, 'SAIL', 'segloss1', 'test', *SAIL_FLAGS))
+    r = read_part(tmp, 'NCex_E6-SAIL-segloss1-DME-test')
+    tf = build_transform('test', argparse.Namespace(input_size=64))
+    names = pd.read_csv(csv).query("split == 'test'")['OCT']
+    xb = torch.stack([tf(Image.open(img_dir / f'{n}.jpg').convert('RGB')) for n in names])
+    assert xb.shape[0] == N_IMG > 4
+    out = batch_metrics(teacher, model.seg_model, model, xb, [None] * N_IMG, 9)
+    for k, col, dcol in zip(CKA_LAYERS, CKA_COLS, DCKA_COLS):
+        assert r[col] == pytest.approx(linear_cka(out['feat_t'][k], out['feat_s'][k]), abs=1e-6)
+        assert r[dcol] == pytest.approx(debiased_cka(out['feat_t'][k], out['feat_s'][k]), abs=1e-6)
+    assert r['cka_enc-1'] < 0.999
+
+
 def test_run_gt_label_mismatch_alerts(e6_env, monkeypatch):
     tmp, csv, img_dir, th_dir = e6_env
     write_masks(th_dir, 10)                                  # OCTExplorer-like 0..10 vs Stage I 0..8
@@ -276,14 +354,31 @@ def test_run_gt_label_mismatch_alerts(e6_env, monkeypatch):
 
 
 def test_run_baseline_auroc_only(e6_env, monkeypatch):
+    """Baselines need no --seg_ckpt_path and never load Stage I."""
     tmp, csv, img_dir, th_dir = e6_env
     base = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(3, 2)).eval()
-    patch_models(monkeypatch, base, logit_unet())
-    e6.main(e6_argv(tmp, csv, img_dir, th_dir, 'ResNet-50', 'frozen', 'test', '--model', 'resnet-50',
-                    '--finetune', 'microsoft/resnet-50', '--resume', 'r.pth', '--seed', '7'))
+    patch_models(monkeypatch, base, None)
+
+    def no_stage1(*a, **k):
+        raise AssertionError('Stage I loaded for a baseline')
+    monkeypatch.setattr(e6, 'load_stage1_unet', no_stage1)
+    argv = e6_argv(tmp, csv, img_dir, th_dir, 'ResNet-50', 'frozen', 'test', '--model', 'resnet-50',
+                   '--finetune', 'microsoft/resnet-50', '--resume', 'r.pth', '--seed', '7')
+    i = argv.index('--seg_ckpt_path')
+    del argv[i:i + 2]
+    e6.main(argv)
     r = read_part(tmp, 'NCex_E6-ResNet-50-frozen-DME-seed7-test')
     assert np.isfinite(r['auroc']) and np.isfinite(r['acc']) and r['n_gt'] == 0
-    assert all(np.isnan(r[c]) for c in ['retina_dice_gt', 'layer_dice_gt', 'dice_vs_stage1'] + CKA_COLS)
+    assert all(np.isnan(r[c]) for c in ['retina_dice_gt', 'layer_dice_gt', 'dice_vs_stage1'] + CKA_COLS + DCKA_COLS)
+
+
+def test_run_seg_variants_need_seg_ckpt(e6_env):
+    tmp, csv, img_dir, th_dir = e6_env
+    argv = e6_argv(tmp, csv, img_dir, th_dir, 'SAIL', 'stage1', 'test', *SAIL_FLAGS[:-2])
+    i = argv.index('--seg_ckpt_path')
+    del argv[i:i + 2]
+    with pytest.raises(ValueError, match='seg_ckpt_path'):
+        e6.main(argv)
 
 
 def test_parser_accepts_task9_command():
@@ -386,7 +481,8 @@ def test_aggregate(tmp_path, monkeypatch):
     monkeypatch.setenv('WANDB_MODE', 'disabled')
     rows = [part_row('SAIL', 'full', 'test', 0.90, 0.6), part_row('SAIL', 'full', 'test', 0.92, 0.7, '-s1952', 1952),
             part_row('SAIL', 'full', 'test', 0.94, 0.8, '-s5235', 5235),
-            part_row('SAIL', 'stage1', 'test', np.nan, 1.0), part_row('SAIL', 'stage1', 'test', np.nan, 1.0, '-s1952', 1952),
+            part_row('SAIL', 'stage1', 'test', np.nan, 1.0),
+            part_row('SAIL', 'stage1', 'test', np.nan, 1.0, '-s1952', 1952),
             part_row('ViT-B16', 'frozen', 'test', 0.8, np.nan, '-seed7', seed=7),
             part_row('SAIL', 'full', 'val', 0.1, 0.1, '-s1952', 1952)]        # val: ignored
     out = write_parts(tmp_path, rows)
@@ -396,8 +492,12 @@ def test_aggregate(tmp_path, monkeypatch):
     full = s.loc['NCex_E6-SAIL-full-DME']
     assert full['n'] == 3 and full['auroc_mean'] == pytest.approx(0.92) and full['auroc_sd'] == pytest.approx(0.02)
     assert full['dice_vs_stage1_mean'] == pytest.approx(0.7) and full['replicates'] == '1952/0 42/0 5235/0'
+    assert full['auroc_n'] == 3 and full['cka_enc-1_n'] == 0
     st = s.loc['NCex_E6-SAIL-stage1-DME']
     assert st['n'] == 2 and np.isnan(st['auroc_mean']) and st['dice_vs_stage1_mean'] == 1.0
+    assert st['auroc_n'] == 0 and st['dice_vs_stage1_n'] == 2                  # NaN replicates are visible
+    cols = list(s.columns)
+    assert cols[cols.index('auroc_sd') + 1] == 'auroc_n' and 'dcka_enc-1_mean' in cols
     vit = s.loc['NCex_E6-ViT-B16-frozen-DME']
     assert vit['n'] == 1 and np.isnan(vit['auroc_sd']) and vit['variant'] == 'frozen'
     pd.testing.assert_frame_equal(aggregate_seeds(pd.read_csv(out / 'anatomy.csv')).set_index('group'), s)

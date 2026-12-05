@@ -1,6 +1,6 @@
 """NCex E6: anatomy retention of Stage-II variants (reviewer: "is SAIL still anatomy-aware after Stage II?").
 
---mode run       one checkpoint on --split val|test -> parts/NCex_E6-<model>-<variant>-<dataset><seed suffix>-<split>.csv
+--mode run       one checkpoint on --split val|test -> parts/NCex_E6-<model>-<variant>-<dataset><suffix>-<split>.csv
                    --variant_tag stage1 : the Stage-I network itself (--seg_ckpt_path), no classifier, no --resume
                    SAIL (--model SMP)   : the fine-tuned SMPClassifier (--resume); its .seg_model is the student
                    baselines            : AUROC / accuracy only (no seg head)
@@ -16,7 +16,10 @@ Per checkpoint and split (columns CSV_COLUMNS):
                    numbers of the OCTExplorer layers and of Stage I then do not correspond
   dice_vs_stage1   the same layer Dice against the Stage-I argmax on the same input tensor
   cka_enc-2/-1     linear CKA over images between the GAP'd encoder features (encoder outputs -2 and -1) of the
-                   student and of Stage I
+                   student and of Stage I, on all images of the split at once (not averaged over batches)
+  dcka_enc-2/-1    the same with the debiased (unbiased HSIC) estimator. Plain linear CKA is biased upward when the
+                   feature width (1024 / 2048) is large against n_images: unrelated features can read 0.6-0.9.
+                   Read cka_* together with n_images, and prefer dcka_* for small splits
 Every image goes through the model's test transform (build_model's: build_transform('test') for SAIL / Stage I, the HF
 processor for HF baselines); the Stage-I teacher sees the same tensor as the classifier. The OCTExplorer layer GT
 (NCex_E5_make_data.LayerLoader, add_bound 0) is mapped onto that input grid with build_transform_mask, i.e. the same
@@ -24,6 +27,8 @@ Resize + CenterCrop with NEAREST interpolation (gt_to_input_grid).
 
 Original seed = the rows whose run name carries no seed suffix (run == util.multiseed.base_name(run)); `select`
 uses only those. `aggregate` groups every test row by base_name(run), the original seed included.
+merge reads every parts/*.csv: clean parts/ (or use a new --run_id) when the λ grid changes, or select still sees the
+old segloss<λ> rows.
 See docs/plans/2026-12-04-ncex-e6-anatomy-retention.md.
 """
 import argparse
@@ -48,7 +53,8 @@ from util.multiseed import base_name, seed_suffix
 EXPERIMENT = 'E6'
 CKA_LAYERS = (-2, -1)
 CKA_COLS = [f'cka_enc{k}' for k in CKA_LAYERS]  # cka_enc-2, cka_enc-1
-METRICS = ['auroc', 'acc', 'retina_dice_gt', 'layer_dice_gt', 'dice_vs_stage1'] + CKA_COLS
+DCKA_COLS = [f'dcka_enc{k}' for k in CKA_LAYERS]  # dcka_enc-2, dcka_enc-1
+METRICS = ['auroc', 'acc', 'retina_dice_gt', 'layer_dice_gt', 'dice_vs_stage1'] + CKA_COLS + DCKA_COLS
 CSV_COLUMNS = (['model', 'variant', 'dataset', 'split', 'split_seed', 'seed', 'run'] + METRICS
                + ['n_images', 'n_gt', 'resume'])
 STAGE1 = 'stage1'
@@ -66,8 +72,8 @@ def get_args_parser():
                         help='UF table mapping each OCT folder to its layer-surface file (column "Surface Name")')
     parser.add_argument('--seg_ckpt_path', default='', type=str,
                         help='Stage-I segmentation checkpoint (smp Unet resnet50): the reference of dice_vs_stage1 / '
-                             'CKA and the model of --variant_tag stage1. Separate from --finetune, which means '
-                             'something else for the baselines')
+                             'CKA and the model of --variant_tag stage1 (not needed for baselines). Separate from '
+                             '--finetune, which means something else for the baselines')
     parser.add_argument('--seg_classes', default=9, type=int, help='Stage-I classes K (0 = background)')
     parser.add_argument('--keep_dice', default=0.95, type=float,
                         help='select: lambda* = best val AUROC among segloss<lambda> with dice_vs_stage1 >= this')
@@ -107,6 +113,31 @@ def linear_cka(x, y):
     x = x - x.mean(0, keepdim=True)
     y = y - y.mean(0, keepdim=True)
     return float((x.T @ y).norm() ** 2 / ((x.T @ x).norm() * (y.T @ y).norm()))
+
+
+def _hsic_u(k, l):
+    """Unbiased HSIC (Song et al., 2012) of two (n, n) Gram matrices whose diagonals are zero."""
+    n = k.shape[0]
+    k1, l1 = k.sum(1), l.sum(1)
+    return float(((k * l).sum() + k1.sum() * l1.sum() / ((n - 1) * (n - 2)) - 2.0 / (n - 2) * (k1 @ l1))
+                 / (n * (n - 3)))
+
+
+def debiased_cka(x, y):
+    """Debiased linear CKA (unbiased HSIC; Nguyen et al., 2021) between (N, D1) and (N, D2) features of the same N
+    samples; ~0 for unrelated features however large D is against N. NaN for N < 4 or a non-positive denominator."""
+    x = torch.as_tensor(x).double()
+    y = torch.as_tensor(y).double()
+    n = x.shape[0]
+    if n < 4:
+        return float('nan')
+    k, l = x @ x.T, y @ y.T
+    k.fill_diagonal_(0)
+    l.fill_diagonal_(0)
+    denom = _hsic_u(k, k) * _hsic_u(l, l)
+    if not denom > 0:
+        return float('nan')
+    return float(_hsic_u(k, l) / denom ** 0.5)
 
 
 def gt_to_input_grid(labels, input_size):
@@ -176,13 +207,15 @@ def batch_metrics(teacher, student, classifier, xb, gts, num_classes, layers=CKA
 
 
 def aggregate_cka(feats_t, feats_s):
-    """{cka_enc<k>: linear CKA over all images} from per-batch lists of GAP features."""
+    """{cka_enc<k>, dcka_enc<k>: linear / debiased CKA over all images} from per-batch lists of GAP features (the
+    batches are concatenated first: CKA of the whole split, not a mean of per-batch CKAs)."""
     out = {}
-    for k, col in zip(CKA_LAYERS, CKA_COLS):
+    for k, col, dcol in zip(CKA_LAYERS, CKA_COLS, DCKA_COLS):
         if feats_t.get(k):
-            out[col] = linear_cka(torch.cat(feats_t[k]), torch.cat(feats_s[k]))
+            ft, fs = torch.cat(feats_t[k]), torch.cat(feats_s[k])
+            out[col], out[dcol] = linear_cka(ft, fs), debiased_cka(ft, fs)
         else:
-            out[col] = float('nan')
+            out[col] = out[dcol] = float('nan')
     return out
 
 
@@ -261,19 +294,28 @@ def run_name(args):
 
 
 def run(args):
-    for flag in ('model_tag', 'variant_tag', 'dataset_tag', 'seg_ckpt_path'):
+    for flag in ('model_tag', 'variant_tag', 'dataset_tag'):
         if not getattr(args, flag):
             raise ValueError(f'--mode run needs --{flag}')
+    kind = model_kind(args)
+    if kind != 'baseline' and not args.seg_ckpt_path:
+        raise ValueError(f'--mode run ({kind}) needs --seg_ckpt_path')
     out_dir = run_dir(args, EXPERIMENT)
     args.task = run_name(args)
     part = f'{args.task}-{args.split}'
     set_seed(args.seed)
     init_wandb(argparse.Namespace(**{**vars(args), 'task': part}), EXPERIMENT)
+    try:
+        return _run(args, out_dir, part, kind)
+    finally:
+        wandb.finish()
+
+
+def _run(args, out_dir, part, kind):
     write_config(args, out_dir, part)
     start = time.time()
-
-    kind = model_kind(args)
-    teacher = load_stage1_unet(args.seg_ckpt_path, classes=args.seg_classes).to(args.device).eval()
+    teacher = (load_stage1_unet(args.seg_ckpt_path, classes=args.seg_classes).to(args.device).eval()
+               if kind != 'baseline' else None)
     model = student = None
     if kind == STAGE1:
         student, transform = teacher, build_transform('test', args)
@@ -329,7 +371,8 @@ def run(args):
            'layer_dice_gt': nanmean([m['layer_dice_gt'] for m in with_gt]) if with_gt else float('nan'),
            'dice_vs_stage1': (nanmean([m['dice_vs_stage1'] for m in per_image])
                               if student is not None else float('nan')),
-           **(aggregate_cka(feats_t, feats_s) if student is not None else {c: float('nan') for c in CKA_COLS}),
+           **(aggregate_cka(feats_t, feats_s) if student is not None
+              else {c: float('nan') for c in CKA_COLS + DCKA_COLS}),
            'n_images': len(labels), 'n_gt': len(with_gt),
            'resume': args.seg_ckpt_path if kind == STAGE1 else args.resume}
     gt_labels = sorted(int(v) for v in gt_values)
@@ -351,7 +394,6 @@ def run(args):
     wandb.run.summary.update({k: row[k] for k in METRICS + ['n_images', 'n_gt']})
     wandb.log({'anatomy_row': wandb.Table(dataframe=df)})
     print(f'E6 {part} finished in {time.time() - start:.0f}s')
-    wandb.finish()
     return row
 
 
@@ -380,9 +422,6 @@ def merge(args):
     df = merge_parts(out_dir, 'anatomy.csv')
     df = df[CSV_COLUMNS + [c for c in df.columns if c not in CSV_COLUMNS]]
     df = df.sort_values(['model', 'variant', 'dataset', 'split', 'split_seed', 'seed'], kind='mergesort')
-    dup = df.duplicated(['run', 'split'], keep=False)
-    if dup.any():
-        print(f'[merge] WARNING: duplicated run/split rows:\n{df.loc[dup, ["run", "split"]].to_string(index=False)}')
     df.to_csv(os.path.join(out_dir, 'anatomy.csv'), index=False)
     merge_configs(out_dir)
     with pd.option_context('display.width', 250, 'display.max_columns', 30):
@@ -452,9 +491,13 @@ def select(args):
     if fallback:
         write_alert(out_dir, 'E6_lambda_fallback', f'E6 select: no lambda keeps dice_vs_stage1 >= {args.keep_dice}',
                     f'Fell back to lambda={lam}, the highest dice_vs_stage1 on val. See lambda_grid.csv.')
-    cols = ['variant', 'lam', 'auroc', 'acc', 'dice_vs_stage1', 'layer_dice_gt', 'retina_dice_gt'] + CKA_COLS
+    cols = (['variant', 'lam', 'auroc', 'acc', 'dice_vs_stage1', 'layer_dice_gt', 'retina_dice_gt']
+            + CKA_COLS + DCKA_COLS)
     with pd.option_context('display.width', 250, 'display.max_columns', 30):
         print(grid[cols + ['selected']].round(4).to_string(index=False))
+    print('grid rows (check that every part belongs to the current λ grid):')
+    for r in grid.itertuples():
+        print(f'  {r.variant}: resume={r.resume}  part={os.path.join(out_dir, "parts", f"{r.run}-{r.split}.csv")}')
     print(f'lambda* = {lam}{" (FALLBACK)" if fallback else ""} -> {os.path.join(out_dir, "selected_lambda.txt")}')
     wandb.run.summary.update({'selected_lambda': lam, 'fallback': fallback})
     wandb.log({'lambda_grid': wandb.Table(dataframe=grid)})
@@ -463,7 +506,8 @@ def select(args):
 
 
 def aggregate_seeds(df):
-    """Test rows grouped by base_name(run): n replicates, and mean / sd (ddof 1) of every metric."""
+    """Test rows grouped by base_name(run): n replicates (group size), and per metric mean / sd (ddof 1) / n (the
+    non-NaN count, so a NaN replicate shows)."""
     t = df[df['split'] == 'test'].copy()
     t['group'] = t['run'].astype(str).map(base_name)
     out = []
@@ -473,7 +517,7 @@ def aggregate_seeds(df):
                'replicates': ' '.join(sorted(f'{a}/{b}' for a, b in zip(g['split_seed'], g['seed'])))}
         for m in METRICS:
             v = pd.to_numeric(g[m], errors='coerce')
-            row[f'{m}_mean'], row[f'{m}_sd'] = v.mean(), v.std(ddof=1)
+            row[f'{m}_mean'], row[f'{m}_sd'], row[f'{m}_n'] = v.mean(), v.std(ddof=1), int(v.notna().sum())
         out.append(row)
     return pd.DataFrame(out)
 
