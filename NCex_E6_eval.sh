@@ -49,6 +49,8 @@
 #   parts/NCex_E6-<MODEL>-<VARIANT>-<DATASET><RUN_SUFFIX>-<SPLIT>.csv, configs/, examples/   (metrics)
 #   anatomy.csv, config.yaml (merge); lambda_grid.csv, selected_lambda.txt (select: the canonical λ*, e.g. "1")
 #   anatomy_multiseed.csv (aggregate); xai/output_dir, xai/output_logs (xai)
+#   xai/done/<MODEL>_<VARIANT>_<DATASET><RUN_SUFFIX>_<XAI>   (empty marker, touched when the xai child exits 0;
+#   NC_submit_all.sh uses it as the xai done-test)
 # ─────────────────────────────────────────────────────────────────────────────
 source ./NCex_sbatch_common.sh || exit 1
 source ./multiseed_env.sh || exit 1   # SPLIT_DIR (read by uf_csv and the XAI scripts) SEED_ARGS RUN_SUFFIX
@@ -142,7 +144,13 @@ case "${STAGE}" in
             # also goes into the script's --task string), $10 ADD_WORDS2 = the override (CLI only, last)
             bash finetune_retfound_UFbenchmark_v5_eval_full2.sh "${DATASET}" "${MODEL}" "${FINETUNED_MODEL}" "${CKPT}" 2 \
                 "${INPUT_SIZE}" "${XAI}" "${INPUT_SIZE}" "" "${OVERRIDE}"
-        fi ;;
+        fi
+        RC=$?
+        # done marker for NC_submit_all.sh (the XAI results themselves go to wandb); the child's exit code is kept
+        if [ ${RC} -eq 0 ]; then
+            mkdir -p "${E6_DIR}/xai/done" && touch "${E6_DIR}/xai/done/${MODEL_TAG}_${VARIANT}_${DATASET}${RUN_SUFFIX}_${XAI}"
+        fi
+        exit ${RC} ;;
     merge|aggregate)
         nc_setup_job octxai
         python NCex_E6_eval.py --mode ${STAGE} --run_id ${RUN_ID} --results_root ${RESULTS_ROOT} ;;

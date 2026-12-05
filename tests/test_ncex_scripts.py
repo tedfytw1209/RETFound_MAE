@@ -57,7 +57,9 @@ NCEX_STUBS = ("exec 3>&1; export NCEX_JOBS=$(mktemp); trap 'rm -f \"$NCEX_JOBS\"
               'sbatch(){ echo "CMD sbatch $*" >&3; echo >> "$NCEX_JOBS"; echo "job$(( $(wc -l < "$NCEX_JOBS") ))"; }; '
               'module(){ echo "CMD module $*" >&3; }; conda(){ echo "CMD conda $*" >&3; }; '
               'squeue(){ :; }; '  # an empty queue: never the user's real one
-              'export -f torchrun python sbatch module conda squeue; ')
+              # the E6 xai done marker: recorded, never written to the real results root
+              'mkdir(){ echo "CMD mkdir $*" >&3; }; touch(){ echo "CMD touch $*" >&3; }; '
+              'export -f torchrun python sbatch module conda squeue mkdir touch; ')
 # environment knobs that would change the commands: the golden runs never inherit them
 NCEX_CLEAR_ENV = ('RESULTS_ROOT_OVERRIDE', 'SAIL_EPOCHS', 'BASE_EPOCHS', 'RUN_SUFFIX', 'SPLIT_DIR', 'N_PER_CLASS',
                   'TIMM_FUSED_ATTN', 'RERUN_DONE', 'DRY_RUN', 'BASE_SPLIT')
@@ -769,8 +771,9 @@ def test_e6_eval_rejects_a_bad_seed_mode():
 
 
 # --- NC_submit_all.sh (dry run: nc_submit prints "[dry] sbatch --job-name=<name> <args>" and the id dry_<name>) -------
-def submit_all(*args, **env):
-    out = subprocess.run(['bash', '-c', NCEX_STUBS + 'bash NC_submit_all.sh "$@"', '_', *args], cwd=REPO, text=True,
+def submit_all(*args, stubs='', **env):
+    out = subprocess.run(['bash', '-c', NCEX_STUBS + stubs + 'bash NC_submit_all.sh "$@"', '_', *args], cwd=REPO,
+                         text=True,
                          capture_output=True, check=True,
                          env=_ncex_env(DRY_RUN='1', RESULTS_ROOT_OVERRIDE='/nonexistent', E6_RUN_ID='R', **env))
     return [l[len('[dry] sbatch '):] for l in out.stderr.splitlines() if l.startswith('[dry] sbatch')]
@@ -781,7 +784,7 @@ def test_submit_all_default_e6_grid_and_dependencies():
     trains = [l for l in dry if 'NCex_E6_train.sh' in l]
     assert len(trains) == 1 + 2 + 4
     m = [l for l in dry if 'NCex_E6_eval.sh R metrics SAIL segloss1 ' in l]
-    assert len(m) == 2 and all('--dependency=afterok:dry_NCex_E6_train_SAIL_segloss1_sorig_R ' in l for l in m)
+    assert len(m) == 2 and all('--dependency=afterok:dry_NCex_E6_train_SAIL_segloss1_orig_R ' in l for l in m)
     assert any('metrics SAIL full val' in l and '--dependency' not in l for l in dry)
     xai = [l for l in dry if 'NCex_E6_eval.sh R xai ' in l]
     assert len(xai) == 7 and all('--time=72:00:00' in l and '--dependency=afterok:dry_NCex_E6_train_' in l for l in xai)
@@ -798,7 +801,7 @@ def test_submit_all_seeds_mode_uses_the_lambda_and_exports_the_seed():
     assert all('--export=ALL,SEED=1952,SEED_MODE=split ' in l or '--export=ALL,SEED=5235,SEED_MODE=split ' in l
                for l in trains)
     assert sum('segloss0.3' in l for l in trains) == 2 and not any('segloss1 ' in l for l in trains)
-    assert any('NCex_E6_eval.sh R aggregate' in l and '--dependency=afterok:dry_NCex_E6_merge_R ' in l for l in dry)
+    assert any('NCex_E6_eval.sh R aggregate' in l and '--dependency=afterok:dry_NCex_E6_merge_seeds_R ' in l for l in dry)
 
 
 def test_submit_all_seeds_mode_without_lambda_fails():
@@ -810,3 +813,16 @@ def test_submit_all_e5_chain():
     dry = submit_all('default', EXPS='E5', E5_RUN_IDS='X:retina')
     assert 'NCex_E5_make_data.sh X retina' in dry[0]
     assert sum('NCex_E5_train.sh X ' in l for l in dry) == 5 and sum('NCex_E5_eval.sh X ' in l for l in dry) == 6
+
+
+def test_submit_all_seeds_merge_is_its_own_job_after_a_queued_default_merge():
+    # the default merge NCex_E6_merge_R is queued (id 777): the seeds merge must still be submitted under its own name,
+    # after it, and aggregate must depend on the seeds merge
+    queue = ('squeue(){ case "$*" in *%j*) echo NCex_E6_merge_R ;; *"-t PD"*) ;; '
+             '*"-n NCex_E6_merge_R "*) echo "777 Resources" ;; esac; }; export -f squeue; ')
+    dry = submit_all('seeds', SEEDS='1952', E6_LAMBDA='0.3', stubs=queue)
+    merge = [l for l in dry if 'NCex_E6_eval.sh R merge' in l]
+    assert len(merge) == 1 and merge[0].startswith('--job-name=NCex_E6_merge_seeds_R ')
+    assert ':777 ' in merge[0] and 'dry_NCex_E6_metrics_SAIL_segloss0.3_test_s1952_R' in merge[0]
+    agg = [l for l in dry if 'NCex_E6_eval.sh R aggregate' in l]
+    assert len(agg) == 1 and '--dependency=afterok:dry_NCex_E6_merge_seeds_R ' in agg[0]

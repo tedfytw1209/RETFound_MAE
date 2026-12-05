@@ -27,13 +27,19 @@
 # Every argument (ids, dataset, λ, seeds, XAI methods, SEED_MODE) is checked here, before anything is submitted.
 #
 # Jobs and skipping (nc_submit in NCex_sbatch_common.sh):
-#   job names  NCex_E6_<stage>_<model>_<variant>[_<split>|_<xai>]_s<seed|orig>_<E6_RUN_ID>, NCex_E6_merge|select|
-#              aggregate_<E6_RUN_ID>; NCex_E5_<stage>[_<model>]_<E5 id>. A job queued under its name is not submitted
-#              again; its queued id still feeds the dependencies downstream.
+#   job names  NCex_E6_<stage>_<model>_<variant>[_<split>|_<xai>]_<tag>_<E6_RUN_ID> with <tag> = RUN_SUFFIX without
+#              its '-' (s1952 | seed1952) or orig (SEED unset, or SEED=42 in split mode); NCex_E6_merge_<E6_RUN_ID> ->
+#              NCex_E6_select_<E6_RUN_ID> (default), NCex_E6_merge_seeds_<E6_RUN_ID> -> NCex_E6_aggregate_<E6_RUN_ID>
+#              (seeds; it also waits for a queued default merge / select, so the two merges never write anatomy.csv
+#              at once); NCex_E5_<stage>[_<model>]_<E5 id>. A job queued under its name is not submitted again; its
+#              queued id still feeds the dependencies downstream.
+#   dead jobs  a job of that name PENDING with reason DependencyNeverSatisfied (an upstream job failed) can never run:
+#              it is scancel'ed (DRY_RUN: [dry] scancel <ids>) and submitted again. Nothing else is cancelled.
 #   done-tests train: train_done <ckpt dir><RUN_SUFFIX> <epochs>; metrics: the part CSV exists; merge: the merged CSV
-#              is newer than every part; select / aggregate: their output is newer than anatomy.csv. A job whose
-#              upstream job is submitted or queued always runs (its old output would be stale). xai writes no
-#              result file (results go to wandb) and is resubmitted on every call unless queued: XAI_METHODS= skips it.
+#              is newer than every part; select / aggregate: their output is newer than anatomy.csv; xai: the marker
+#              <E6 dir>/xai/done/<model>_<variant>_<dataset><RUN_SUFFIX>_<xai> that NCex_E6_eval.sh touches when the
+#              XAI eval exits 0 (the results go to wandb). A job whose upstream job is submitted or queued always
+#              runs (its old output would be stale).
 #   seed jobs  sbatch --export=ALL,SEED=<k>,SEED_MODE=$SEED_MODE; RUN_SUFFIX for the done-tests comes from a fresh
 #              SEED=<k> source ./multiseed_env.sh per seed. Original-seed jobs run with SEED unset.
 #   wall time  xai --time=72:00:00; merge / select / aggregate --time=02:00:00 (CLI options override #SBATCH)
@@ -103,12 +109,28 @@ trap 'rm -f "${TALLY}"' EXIT
 # upstream ids (dep_flag); with any upstream id the done-test is dropped. Prints the job id: the new one, the queued
 # one(s) when a job of that name is already queued, nothing when done. Fails when sbatch fails.
 submit() {
-    local name=$1 done_test=$2 dep jid log rc
+    local name=$1 done_test=$2 dep jid log rc dead
     dep=$(dep_flag $3)
     shift 3
     [ -n "${dep}" ] && done_test=""
+    # a pending job of this name whose dependency can never be satisfied (an upstream job failed) never runs: cancel it
+    if command -v squeue >/dev/null 2>&1; then
+        dead=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -t PD -o '%i %r' 2>/dev/null |
+            awk '$2=="DependencyNeverSatisfied"{print $1}' | tr '\n' ' ')
+        dead=${dead% }
+        if [ -n "${dead}" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                echo "[dry] scancel ${dead}" >&2
+            else
+                scancel ${dead} || { echo "[error] scancel failed: ${name} (${dead})" >&2; return 1; }
+            fi
+            echo "[cancel] ${name}: ${dead} (DependencyNeverSatisfied)" >&2
+        fi
+    fi
     log=$(mktemp) || return 1
-    jid=$(nc_submit "${name}" "${done_test}" ${dep} "$@" 2>"${log}"); rc=$?
+    # DRY_RUN cancels nothing, so nc_submit (in this subshell) must not count the dead jobs as queued
+    jid=$([ -n "${dead}" ] && [ "${DRY_RUN:-0}" = "1" ] && squeue() { :; }
+          nc_submit "${name}" "${done_test}" ${dep} "$@" 2>"${log}"); rc=$?
     cat "${log}" >&2
     if [ ${rc} -ne 0 ]; then rm -f "${log}"; return 1; fi
     if [ -n "${jid}" ]; then
@@ -167,7 +189,8 @@ submit_e5() {
 METRIC_JIDS=""
 # e6_seed_jobs <segloss variants...>: train / metrics / xai of the current seed (SEED, RUN_SUFFIX set by the caller)
 e6_seed_jobs() {
-    local tag=s${SEED:-orig} export_args=() splits=(val test) spec m v split jid train_jid x
+    local tag=${RUN_SUFFIX#-} export_args=() splits=(val test) spec m v split jid train_jid x
+    tag=${tag:-orig}   # s1952 | seed1952 | orig (RUN_SUFFIX of this seed, set by the caller's seed_env)
     if [ -n "${SEED}" ]; then export_args=(--export=ALL,SEED=${SEED},SEED_MODE=${SEED_MODE}); splits=(test); fi
     # reference / Stage-I metrics: no dependency
     for spec in SAIL:stage1 $(printf '%s:full ' "${NCEX_MODELS[@]}"); do
@@ -192,16 +215,24 @@ e6_seed_jobs() {
             METRIC_JIDS="${METRIC_JIDS} ${jid}"
         done
         for x in ${XAI_METHODS}; do
-            submit "NCex_E6_xai_${m}_${v}_${x}_${tag}_${E6_RUN_ID}" "" "${train_jid}" --time=72:00:00 \
+            submit "NCex_E6_xai_${m}_${v}_${x}_${tag}_${E6_RUN_ID}" \
+                "[ -f $(q "${E6_DIR}/xai/done/${m}_${v}_${DATASET}${RUN_SUFFIX}_${x}") ]" "${train_jid}" --time=72:00:00 \
                 "${export_args[@]}" NCex_E6_eval.sh "${E6_RUN_ID}" xai "$m" "$v" "$x" "${DATASET}" >/dev/null || exit 1
         done
     done
 }
-# e6_merge: merge (afterok every metrics job) -> prints the merge id
+# e6_merge <job-name> [extra upstream ids]: merge (afterok every metrics job) -> prints the merge id
 e6_merge() {
-    submit "NCex_E6_merge_${E6_RUN_ID}" \
+    submit "$1" \
         "[ -f $(q "${E6_DIR}/anatomy.csv") ] && [ -z \"\$(find $(q "${E6_DIR}/parts") -name '*.csv' -newer $(q "${E6_DIR}/anatomy.csv"))\" ]" \
-        "${METRIC_JIDS}" --time=02:00:00 NCex_E6_eval.sh "${E6_RUN_ID}" merge
+        "${METRIC_JIDS} $2" --time=02:00:00 NCex_E6_eval.sh "${E6_RUN_ID}" merge
+}
+# queued_ids <job-names...>: ids of this user's queued jobs with those names (not the dead DependencyNeverSatisfied ones)
+queued_ids() {
+    local n
+    command -v squeue >/dev/null 2>&1 || return 0
+    for n in "$@"; do squeue -u "${USER:-$(whoami)}" -h -n "$n" -o '%i %r' 2>/dev/null; done |
+        awk '$2!="DependencyNeverSatisfied"{print $1}' | tr '\n' ' '
 }
 
 submit_e6_default() {
@@ -209,7 +240,7 @@ submit_e6_default() {
     for l in ${LAMBDAS}; do segloss+=("segloss$l"); done
     SEED=""; seed_env "" || exit 1
     e6_seed_jobs "${segloss[@]}"
-    merge_jid=$(e6_merge) || exit 1
+    merge_jid=$(e6_merge "NCex_E6_merge_${E6_RUN_ID}") || exit 1
     submit "NCex_E6_select_${E6_RUN_ID}" "[ $(q "${E6_DIR}/selected_lambda.txt") -nt $(q "${E6_DIR}/anatomy.csv") ]" \
         "${merge_jid}" --time=02:00:00 NCex_E6_eval.sh "${E6_RUN_ID}" select "${DATASET}" >/dev/null || exit 1
 }
@@ -227,7 +258,9 @@ submit_e6_seeds() {
         e6_seed_jobs "segloss${lam}"
     done
     SEED=""; seed_env "" || exit 1
-    merge_jid=$(e6_merge) || exit 1
+    # its own job name (a queued default merge must not stand in for it), after any queued default merge / select
+    merge_jid=$(e6_merge "NCex_E6_merge_seeds_${E6_RUN_ID}" \
+        "$(queued_ids "NCex_E6_merge_${E6_RUN_ID}" "NCex_E6_select_${E6_RUN_ID}")") || exit 1
     submit "NCex_E6_aggregate_${E6_RUN_ID}" "[ $(q "${E6_DIR}/anatomy_multiseed.csv") -nt $(q "${E6_DIR}/anatomy.csv") ]" \
         "${merge_jid}" --time=02:00:00 NCex_E6_eval.sh "${E6_RUN_ID}" aggregate >/dev/null || exit 1
 }
