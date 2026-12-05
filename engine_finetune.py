@@ -20,6 +20,7 @@ from sklearn.metrics import (
 from pycm import ConfusionMatrix
 import util.misc as misc
 import util.lr_sched as lr_sched
+from util.freeze import set_frozen_eval
 from util.fairness import fariness_score
 
 def compute_regularization_loss(model, l1_reg=0.0, l2_reg=0.0):
@@ -101,6 +102,8 @@ def train_one_epoch(
 ):
     """Train the model for one epoch."""
     model.train(True)
+    if getattr(args, 'frozen_eval', False):
+        set_frozen_eval(model.module if hasattr(model, 'module') else model)
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
     use_amp = getattr(args, "use_amp", True)  # default to True if not set

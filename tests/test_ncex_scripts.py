@@ -37,4 +37,5 @@ def test_A9_eval_smp_full_task_override_via_addcmd():
                    '--smp_learnable_alpha', '--task NCex_E6-SAIL-frozen-DME_binary_all_split-XAIhirescam-EVAL/',
                    '--no_save_heatmaps')
     args = parse_xai_argv(cmds[-1])
-    assert args.task.startswith('NCex_E6-SAIL-frozen') and args.seg_mask and not args.save_heatmaps
+    assert args.task == 'NCex_E6-SAIL-frozen-DME_binary_all_split-XAIhirescam-EVAL/'
+    assert args.seg_mask and not args.save_heatmaps

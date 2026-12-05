@@ -37,6 +37,7 @@ from util.pos_embed import interpolate_pos_embed
 from util.misc import NativeScalerWithGradNormCount as NativeScaler
 from util.losses import FocalLoss, compute_alpha_from_labels
 from util.multiseed import apply_seed_suffix
+from util.freeze import freeze_backbone
 from huggingface_hub import hf_hub_download, login
 from engine_finetune import evaluate_half3D, train_one_epoch, evaluate, reinit_model_weights_
 import wandb
@@ -178,6 +179,9 @@ def get_args_parser():
                         help='Enabling balanced class sampler')
     parser.add_argument('--fix_extractor', action='store_true', default=False,
                         help='Fixing the backbone parameters')
+    parser.add_argument('--frozen_eval', action='store_true', default=False,
+                        help='With --fix_extractor: frozen sub-modules run in eval mode every epoch '
+                             '(BatchNorm statistics, dropout and drop-path of the backbone are fixed)')
     parser.add_argument('--num_k', default=0, type=float)
     parser.add_argument('--img_dir', default='/orange/bianjiang/tienyu/OCT_AD/all_images/', type=str)
     parser.add_argument('--select_layer_idx', default=-1, type=int, help='number of layers to select for training')
@@ -886,17 +890,8 @@ def main(args, criterion):
     model.to(device)
     model_without_ddp = model
 
-    if args.fix_extractor:
-        print("Fixing the backbone parameters")
-        # Hugging Face models with 'classifier' as the head
-        hf_models_with_classifier = ['vit_base_patch16_224', 'efficientnet_b0', 'efficientnet_b4', 'resnet-50', 'dinov3']
-        if args.model in hf_models_with_classifier:
-            head_keyword = 'classifier'
-        else:
-            head_keyword = 'head'  # timm or custom models
-        exclude_keyword = "segmentation_head"
-        for name, param in model.named_parameters():
-            param.requires_grad = head_keyword in name and exclude_keyword not in name
+    if args.fix_extractor and not args.model.startswith('SAM2UNet'):  # SAM2UNetClassifier freezes its own backbone
+        print("Fixing the backbone parameters; trainable:", freeze_backbone(model))
     
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print('number of model params (M): %.2f' % (n_parameters / 1.e6))
@@ -1072,6 +1067,8 @@ def main(args, criterion):
 if __name__ == '__main__':
     parser = get_args_parser()
     args = parser.parse_args()
+    if args.frozen_eval and not args.fix_extractor:
+        raise ValueError('--frozen_eval needs --fix_extractor')
     # non-original seeds get a -s<k> / -seed<k> suffix: output dir and wandb run name both follow args.task
     args.task = apply_seed_suffix(args.task, args.split_seed, args.seed, parser.get_default('seed'))
 

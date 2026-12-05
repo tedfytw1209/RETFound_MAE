@@ -8,16 +8,19 @@ transformers = pytest.importorskip('transformers')
 smp = pytest.importorskip('segmentation_models_pytorch')
 import models_vit
 from SMP.smp_classifier import SMPClassifier
+from util.freeze import classifier_module, freeze_backbone, set_frozen_eval
 
 
 def baseline_models():
-    """The four baselines with the same classes main_finetune.get_model builds, without downloading weights."""
+    """Zero-arg factories for the four baselines, with the same classes main_finetune.get_model builds, without
+    downloading weights. Call baseline_models()[name]() so only the model under test is built."""
     return {
-        'resnet-50': transformers.ResNetForImageClassification(transformers.ResNetConfig(num_labels=2)),
-        'vit-base-patch16-224': transformers.ViTForImageClassification(
+        'resnet-50': lambda: transformers.ResNetForImageClassification(transformers.ResNetConfig(num_labels=2)),
+        'vit-base-patch16-224': lambda: transformers.ViTForImageClassification(
             transformers.ViTConfig(num_labels=2, hidden_dropout_prob=0.2, attention_probs_dropout_prob=0.2)),
-        'timm_efficientnet-b4': timm.create_model('efficientnet_b4', pretrained=False, num_classes=2),
-        'RETFound_mae': models_vit.RETFound_mae(img_size=224, num_classes=2, drop_path_rate=0.2, global_pool=True),
+        'timm_efficientnet-b4': lambda: timm.create_model('efficientnet_b4', pretrained=False, num_classes=2),
+        'RETFound_mae': lambda: models_vit.RETFound_mae(img_size=224, num_classes=2, drop_path_rate=0.2,
+                                                        global_pool=True),
     }
 
 
@@ -37,6 +40,7 @@ def head_names(model):
             head = head() if attr == 'get_classifier' else head
             ids = {id(p) for p in head.parameters()}
             return {n for n, p in model.named_parameters() if id(p) in ids}
+    raise AssertionError(f'no head attribute on {type(model).__name__}')
 
 
 def old_main_finetune_rule(model_name, model):
@@ -49,12 +53,12 @@ def old_main_finetune_rule(model_name, model):
 
 @pytest.mark.parametrize('name', ['resnet-50', 'vit-base-patch16-224', 'RETFound_mae'])
 def test_A1_old_rule_correct_for_three_baselines(name):
-    model = baseline_models()[name]
+    model = baseline_models()[name]()
     assert old_main_finetune_rule(name, model) == head_names(model)
 
 
 def test_A1_old_rule_wrong_for_timm_efficientnet():
-    model = baseline_models()['timm_efficientnet-b4']
+    model = baseline_models()['timm_efficientnet-b4']()
     trainable = old_main_finetune_rule('timm_efficientnet-b4', model)
     assert 'classifier.weight' not in trainable and 'conv_head.weight' in trainable   # documents the bug
 
@@ -68,3 +72,68 @@ def test_A3_smp_rule_is_the_fusion_head():
 def test_A5_sail_seg_head_ends_in_softmax():
     seg = tiny_sail().eval()(torch.randn(1, 3, 64, 64), return_seg=True)[1]   # return_seg: Task 3
     torch.testing.assert_close(seg.sum(1), torch.ones(1, 64, 64), atol=1e-4, rtol=0)
+
+
+# --- Task 2: head-based --fix_extractor and --frozen_eval (util/freeze.py) ---
+
+
+@pytest.mark.parametrize('name', ['resnet-50', 'vit-base-patch16-224', 'RETFound_mae', 'timm_efficientnet-b4'])
+def test_freeze_backbone_leaves_only_the_classifier(name):
+    model = baseline_models()[name]()
+    freeze_backbone(model)
+    assert {n for n, p in model.named_parameters() if p.requires_grad} == head_names(model)
+
+
+@pytest.mark.parametrize('name', ['resnet-50', 'vit-base-patch16-224', 'RETFound_mae'])
+def test_freeze_backbone_matches_old_rule_where_it_was_correct(name):
+    model = baseline_models()[name]()
+    assert set(freeze_backbone(model)) == old_main_finetune_rule(name, model)
+
+
+def test_freeze_backbone_sail():
+    model = tiny_sail()
+    old = {n for n, _ in model.named_parameters() if 'head' in n and 'segmentation_head' not in n}
+    trainable = set(freeze_backbone(model))
+    assert trainable == old == {n for n, p in model.named_parameters() if p.requires_grad}
+    assert trainable and all(n.startswith('head.') for n in trainable)
+
+
+@pytest.mark.parametrize('name', ['resnet-50', 'timm_efficientnet-b4', 'vit-base-patch16-224', 'RETFound_mae'])
+def test_frozen_eval_fixes_bn_and_dropout(name):
+    model = baseline_models()[name]()   # none of these heads has dropout (timm EfficientNet drop_rate defaults to 0)
+    freeze_backbone(model)
+    model.train()
+    set_frozen_eval(model)
+    frozen = [m for m in model.modules() if any(True for _ in m.parameters())
+              and not any(p.requires_grad for p in m.parameters())]
+    assert frozen and all(not m.training for m in frozen)
+    assert classifier_module(model).training
+    x = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        torch.testing.assert_close(logits(model, x), logits(model, x))   # no dropout / drop-path in the frozen part
+
+
+def logits(model, x):
+    if isinstance(model, models_vit.VisionTransformer):
+        # RETFound's forward_features + head: the timm forward() around them differs across timm versions
+        # (timm >= 1.0 passes is_causal and rejects global_pool=True); every frozen module runs in forward_features.
+        return model.head(model.forward_features(x).flatten(1))
+    y = model(x)
+    return getattr(y, 'logits', y)
+
+
+def test_frozen_eval_sail_bn_stats_unchanged():
+    model = tiny_sail()
+    freeze_backbone(model)
+    model.train(); set_frozen_eval(model)
+    bn = next(m for m in model.seg_model.modules() if isinstance(m, torch.nn.BatchNorm2d))
+    before = bn.running_mean.clone()
+    model(torch.randn(2, 3, 64, 64) * 5 + 3)
+    torch.testing.assert_close(bn.running_mean, before)
+    assert model.head.training
+
+
+def test_frozen_eval_without_freeze_changes_nothing():
+    model = tiny_sail()
+    model.train(); set_frozen_eval(model)
+    assert all(m.training for m in model.modules())
