@@ -45,8 +45,7 @@ def get_ncex_parser(description):
                         help='Short dataset name written to the CSV (e.g. UF_DME, OCTDL_ERM)')
     parser.add_argument('--disease_class', default=1, type=int,
                         help='Class index of the disease class (healthy is the other class)')
-    parser.add_argument('--wandb_project', default='NCex_SAIL_revision', type=str,
-                        help='wandb project name')
+    parser.set_defaults(wandb_project='NCex_SAIL_revision')   # --wandb_project comes from main_XAI_evaluation's parser
     return parser
 
 

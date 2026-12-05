@@ -145,6 +145,10 @@ def get_args_parser():
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--split_seed', default=42, type=int,
                         help='seed of the patient split in --data_path (split/tune8-eval2-s<k>); run naming + wandb config only')
+    parser.add_argument('--wandb_project', default='RETFound_MAE_XAI_Evaluation', type=str,
+                        help='wandb project (NCex E6 XAI: NCex_SAIL_revision)')
+    parser.add_argument('--wandb_group', default=None, type=str,
+                        help='wandb group (NCex E6 XAI: E6-<RUN_ID>)')
     parser.add_argument('--resume', default='0',
                         help='resume from checkpoint')
     parser.add_argument('--eval', action='store_true',
@@ -1053,7 +1057,8 @@ def main(args, criterion):
     sampler_val = None
     sampler_test = None
     wandb.init(
-        project="RETFound_MAE_XAI_Evaluation",
+        project=args.wandb_project,
+        group=args.wandb_group,
         name=args.task,
         config=args,
     )

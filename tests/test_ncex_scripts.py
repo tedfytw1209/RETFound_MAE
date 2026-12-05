@@ -425,7 +425,8 @@ def test_e6_train_data_and_out_flags_match_e5():
         e5f = {f for f in flags(e5) if not f.startswith(drop)}
         e6f = {f for f in flags(e6) if not f.startswith(drop)}
         size = {'EffNet-B4': ({'input_size 224'}, {'input_size 380'})}.get(model, (set(), set()))  # e6_train_size
-        assert e6f - e5f == {'fix_extractor', 'frozen_eval'} | size[0] and e5f - e6f == size[1]
+        wb = {'wandb_project NCex_SAIL_revision', 'wandb_group E6-R'}   # e6_wandb_flags
+        assert e6f - e5f == {'fix_extractor', 'frozen_eval'} | wb | size[0] and e5f - e6f == size[1]
         assert '--img_dir /orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/ ' in e6
 
 
@@ -660,20 +661,21 @@ def test_e6_eval_xai_sail_flags():
     assert a.data_path.endswith('/split/tune8-eval2-s1952/DME_binary_all_split.csv')
     assert a.output_dir == f'{E6_DIR}/xai/output_dir' and a.log_dir == f'{E6_DIR}/xai/output_logs'
     # the override ends the line, so it wins over the eval script's own --task / --output_dir / --log_dir
-    assert cmd.split()[-7:] == xai_override('SAIL', 'frozen', 'gradcam++')
+    assert cmd.split()[-11:] == xai_override('SAIL', 'frozen', 'gradcam++')
     assert cmd.split().count('--task') == 2
 
 
 def xai_override(model, variant, xai):
     return ['--task', f'NCex_E6_{model.replace("-", "_")}_{variant}_DME_binary_all_split-R-XAI{xai}-EVAL/',
-            '--output_dir', f'{E6_DIR}/xai/output_dir', '--log_dir', f'{E6_DIR}/xai/output_logs', '--no_save_heatmaps']
+            '--output_dir', f'{E6_DIR}/xai/output_dir', '--log_dir', f'{E6_DIR}/xai/output_logs', '--no_save_heatmaps',
+            '--wandb_project', 'NCex_SAIL_revision', '--wandb_group', 'E6-R']
 
 
 @pytest.mark.parametrize('model,size', [('ResNet-50', 224), ('RETFound', 224), ('EffNet-B4', 380), ('ViT-B16', 224)])
 def test_e6_eval_xai_baseline_step_pixels(model, size):
     """STEP_PIXELS = the eval input size, as baseline_multirun_XAI_eval_full.sh passes it ($INPUT_SIZE twice)."""
     cmd = e6_eval('xai', model, 'frozen', 'hirescam', seed=1952)[-1]
-    assert cmd.split()[-7:] == xai_override(model, 'frozen', 'hirescam') and '--split_seed 1952' in cmd
+    assert cmd.split()[-11:] == xai_override(model, 'frozen', 'hirescam') and '--split_seed 1952' in cmd
     a = parse_xai_argv(e6_eval('xai', model, 'frozen', 'hirescam')[-1])
     m, ft, _ = SPECS[model].split()
     assert (a.model, a.finetune, a.input_size, a.step_pixels) == (m, ft, size, size)

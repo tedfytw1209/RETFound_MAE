@@ -82,6 +82,9 @@ e6_ckpt_dir()  { echo "$(e6_ckpt_root "$1")/$(e6_task "$2" "$3" "$4")${RUN_SUFFI
 # So a RUN_ID / DATASET spelled a-b and one spelled a_b share the wandb run name (their output dirs stay separate)
 e6_xai_task() { local t; t=$(e6_task "$2" "$3" "$4"); echo "${t//-/_}-${1//-/_}-XAI$5-EVAL/"; }
 # --xai values main_XAI_evaluation.py implements (its if/elif chain; tests pin the two lists together)
+# e6_wandb_flags <RUN_ID>: E6 training and XAI runs log to the project / group of the E6 eval runs (NCex_common.py
+# init_wandb: project NCex_SAIL_revision, group E6-<RUN_ID>), so every E6 result sits in one wandb group
+e6_wandb_flags() { echo "--wandb_project NCex_SAIL_revision --wandb_group E6-$1"; }
 NCEX_XAI_METHODS=(rise attn gradcam gradcamv2 scorecam hirescam gradcam++ crp lxt tf_attr)
 
 # Reference ("full", paper recipe) checkpoints. Two layouts (plan section 0, A10):

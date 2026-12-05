@@ -163,6 +163,10 @@ def get_args_parser():
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--split_seed', default=42, type=int,
                         help='seed of the patient split in --data_path (split/tune8-eval2-s<k>); run naming + wandb config only')
+    parser.add_argument('--wandb_project', default=None, type=str,
+                        help='wandb project; default: the built-in project of this run type (NCex E6: NCex_SAIL_revision)')
+    parser.add_argument('--wandb_group', default=None, type=str,
+                        help='wandb group; default: the built-in group of this run type')
     parser.add_argument('--resume', default='',
                         help='resume from checkpoint')
     parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
@@ -534,6 +538,8 @@ def main(args, criterion):
         name = args.task
         group_name = None
         model_add_dir = ""
+    project_name = args.wandb_project or project_name
+    group_name = args.wandb_group or group_name
     wandb.init(
         project=project_name,
         name=name,

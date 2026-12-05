@@ -38,7 +38,7 @@
 #            (baselines, STEP_PIXELS = input size as baseline_multirun_XAI_eval_full.sh). Appended last, so it wins:
 #            --task $(e6_xai_task ...) --output_dir/--log_dir <E6 dir>/xai/... --no_save_heatmaps (no heatmap /
 #            metric cache: the cache is keyed on the task name). main_XAI_evaluation.py rebuilds the task from its first
-#            two '-' fields, hence e6_xai_task's form; wandb project RETFound_MAE_XAI_Evaluation, run name e.g.
+#            two '-' fields, hence e6_xai_task's form; wandb project NCex_SAIL_revision, group E6-<RUN_ID> (e6_wandb_flags), run name e.g.
 #            NCex_E6_SAIL_frozen_DME_binary_all_split-<RUN_ID>-best_model_multiclass_resnet50_new-hirescam-fuse-...-s1952
 #            e6_xai_task turns '-' into '_': a RUN_ID / DATASET spelled a-b and one spelled a_b share a wandb run name
 #            (their output dirs, <E6 dir>/xai/, stay separate)
@@ -134,7 +134,7 @@ case "${STAGE}" in
     xai)
         # the eval scripts do their own module load / conda activate octxai / source multiseed_env.sh (SEED is in the
         # environment, so they read the same split and pass the same SEED_ARGS) and append this override last
-        OVERRIDE="--task $(e6_xai_task "${RUN_ID}" "${MODEL_TAG}" "${VARIANT}" "${DATASET}" "${XAI}") --output_dir ${E6_DIR}/xai/output_dir --log_dir ${E6_DIR}/xai/output_logs --no_save_heatmaps"
+        OVERRIDE="--task $(e6_xai_task "${RUN_ID}" "${MODEL_TAG}" "${VARIANT}" "${DATASET}" "${XAI}") --output_dir ${E6_DIR}/xai/output_dir --log_dir ${E6_DIR}/xai/output_logs --no_save_heatmaps $(e6_wandb_flags "${RUN_ID}")"
         if [ "${MODEL_TAG}" = "SAIL" ]; then
             # $1-$20 = the paper SAIL eval (SAIL_EVAL_FLAGS), $21 $22 = ADDCMD/ADDCMD2, $23 = ADDCMD3 (the override)
             bash finetune_retfound_UFbenchmark_v5_eval_smp_full.sh "${DATASET}" SMP "${SEG_CKPT}" "${CKPT}" 2 512 \

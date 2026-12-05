@@ -33,7 +33,7 @@
 #   ${RESULTS_ROOT}/NCex/E6/<RUN_ID>/checkpoints/NCex_E6-<MODEL>-<VARIANT>-<DATASET><RUN_SUFFIX>/checkpoint-best.pth
 #   (the main appends RUN_SUFFIX = -s<k> | -seed<k> | '' to --task: util/multiseed.py apply_seed_suffix)
 #   e.g. .../NCex/E6/R/checkpoints/NCex_E6-SAIL-segloss0.3-DME_binary_all_split-s1952/checkpoint-best.pth
-# wandb: project RETFound_MAE (hardcoded in the mains), run name = that directory name. Submit everything: NC_submit_all.sh
+# wandb: project NCex_SAIL_revision, group E6-<RUN_ID> (e6_wandb_flags), run name = that directory name. Submit everything: NC_submit_all.sh
 # ─────────────────────────────────────────────────────────────────────────────
 source ./NCex_sbatch_common.sh || exit 1
 source ./multiseed_env.sh || exit 1   # SPLIT_DIR (read by uf_csv) SEED_ARGS RUN_SUFFIX
@@ -59,7 +59,7 @@ fi
 CKPT_OUT=$(e6_ckpt_root "${RUN_ID}")
 # NCex_E5_train.sh's data flags, on the UF split instead of the E5 data
 DATA_FLAGS="--data_path $(uf_csv "${DATASET}") --img_dir ${UF_IMG_DIR} --modality OCT --nb_classes 2 --num_k 0 --eval_score default --visualize_samples --new_subset_num 0"
-OUT_FLAGS="--task $(e6_task "${MODEL_TAG}" "${VARIANT}" "${DATASET}")/ --output_dir ${CKPT_OUT} --log_dir ${CKPT_OUT}"
+OUT_FLAGS="--task $(e6_task "${MODEL_TAG}" "${VARIANT}" "${DATASET}")/ --output_dir ${CKPT_OUT} --log_dir ${CKPT_OUT} $(e6_wandb_flags "${RUN_ID}")"
 
 nc_setup_job retfound_new   # also sets MASTER_PORT
 if [ "${MODEL_TAG}" = "SAIL" ]; then
