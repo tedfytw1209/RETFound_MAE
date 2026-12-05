@@ -36,19 +36,24 @@ baseline_spec() { # <tag> -> "<MODEL> <FINETUNED_MODEL> <INPUT_SIZE>" (native in
 
 # --- E6 (anatomy retention after Stage II): argument checks and checkpoint layout, shared by NCex_E6_train.sh, the
 # E6 eval and NC_submit_all.sh (which can run the checks on the login node, before anything is submitted)
-# nc_name_ok <what> <value>: a run id / dataset name usable in a path and a job name
+# nc_name_ok <what> <value>: a run id / dataset name usable in a path and a job name (not . / .., no leading - or .)
 nc_name_ok() {
-    [[ "$2" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Bad $1 '$2' (allowed: letters, digits, . _ -)" >&2; return 1; }
+    [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+        echo "Bad $1 '$2' (allowed: letters, digits, . _ -; starting with a letter or digit)" >&2; return 1; }
+}
+# nc_in_list <value> <items...>: <value> equals one of the items (exact element match)
+nc_in_list() {
+    local x=$1 v
+    shift
+    for v in "$@"; do [ "$v" = "$x" ] && return 0; done
+    return 1
 }
 # lambda_ok <lambda>: a positive decimal written canonically (0.1 0.3 1 2.5 10; not .3 0.30 1.0 01 1e-1 0 -1), so a
 # seg-loss weight has exactly one spelling and one run / checkpoint name
 lambda_ok() { [[ "$1" =~ ^(0|[1-9][0-9]*)(\.[0-9]*[1-9])?$ ]] && [ "$1" != "0" ]; }
 # e6_variant_ok <MODEL> <VARIANT>: MODEL in NCEX_MODELS; VARIANT full | frozen | segloss<lambda> (SAIL only, lambda_ok)
 e6_variant_ok() {
-    case " ${NCEX_MODELS[*]} " in
-        *" $1 "*) ;;
-        *) echo "Unknown model '$1' (${NCEX_MODELS[*]})" >&2; return 1 ;;
-    esac
+    nc_in_list "$1" "${NCEX_MODELS[@]}" || { echo "Unknown model '$1' (${NCEX_MODELS[*]})" >&2; return 1; }
     case "$2" in
         full|frozen) ;;
         segloss*)
@@ -65,6 +70,12 @@ e6_variant_ok() {
 e6_ckpt_root() { echo "${RESULTS_ROOT}/NCex/E6/$1/checkpoints"; }                       # <RUN_ID>
 e6_task()      { echo "NCex_E6-$1-$2-$3"; }                                             # <MODEL> <VARIANT> <DATASET>
 e6_ckpt_dir()  { echo "$(e6_ckpt_root "$1")/$(e6_task "$2" "$3" "$4")${RUN_SUFFIX}"; }  # <RUN_ID> <MODEL> <VARIANT> <DATASET>; RUN_SUFFIX: multiseed_env.sh
+# e6_xai_task <RUN_ID> <MODEL> <VARIANT> <DATASET> <XAI>: the --task override of the E6 XAI eval. main_XAI_evaluation.py
+# keeps only the first two '-' fields of --task (study, data type) and rebuilds the rest from the model flags, then
+# appends the seed: so field 1 = the E6 run (model, variant, dataset) and field 2 = RUN_ID, each with '-' -> '_'
+e6_xai_task() { local t; t=$(e6_task "$2" "$3" "$4"); echo "${t//-/_}-${1//-/_}-XAI$5-EVAL/"; }
+# --xai values main_XAI_evaluation.py implements (its if/elif chain; tests pin the two lists together)
+NCEX_XAI_METHODS=(rise attn gradcam gradcamv2 scorecam hirescam gradcam++ crp lxt tf_attr)
 
 # Reference ("full", paper recipe) checkpoints. Two layouts (plan section 0, A10):
 #   original run (RUN_SUFFIX empty): the paper runs read by NCex_E4_sanity.sh

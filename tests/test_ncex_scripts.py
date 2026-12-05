@@ -86,6 +86,16 @@ CASES = {
     'e6_train_sail_segloss0.3': ('NCex_E6_train.sh', ('R', 'SAIL', 'segloss0.3')),
     'e6_train_effnetb4_frozen': ('NCex_E6_train.sh', ('R', 'EffNet-B4', 'frozen')),
     'e6_train_sail_frozen_s1952': ('NCex_E6_train.sh', ('R', 'SAIL', 'frozen'), {'SEED': '1952'}),
+    # E6 eval (recorded when NCex_E6_eval.sh was written)
+    'e6_eval_metrics_sail_full_test': ('NCex_E6_eval.sh', ('R', 'metrics', 'SAIL', 'full', 'test')),
+    'e6_eval_metrics_sail_stage1_test': ('NCex_E6_eval.sh', ('R', 'metrics', 'SAIL', 'stage1', 'test')),
+    'e6_eval_metrics_resnet50_frozen_val': ('NCex_E6_eval.sh', ('R', 'metrics', 'ResNet-50', 'frozen', 'val')),
+    'e6_eval_metrics_sail_segloss1_val_s1952': ('NCex_E6_eval.sh', ('R', 'metrics', 'SAIL', 'segloss1', 'val'),
+                                                {'SEED': '1952'}),
+    'e6_eval_xai_sail_segloss1_hirescam': ('NCex_E6_eval.sh', ('R', 'xai', 'SAIL', 'segloss1', 'hirescam')),
+    'e6_eval_xai_effnetb4_frozen_hirescam_s1952': ('NCex_E6_eval.sh', ('R', 'xai', 'EffNet-B4', 'frozen', 'hirescam'),
+                                                   {'SEED': '1952'}),
+    'e6_eval_select': ('NCex_E6_eval.sh', ('R', 'select')),
 }
 
 
@@ -480,6 +490,9 @@ def test_lambda_ok(lam, ok):
     ('SAIL', 'segloss.3', 'Bad seg-loss weight'), ('SAIL', 'segloss', 'Bad seg-loss weight'),
     ('SAIL', 'nonsense', 'Unknown variant'), ('SAIL', 'Frozen', 'Unknown variant'),
     ('VGG', 'frozen', 'Unknown model'), ('sail', 'frozen', 'Unknown model'), ('', 'frozen', 'Unknown model'),
+    # exact element match, not a substring of the space-joined list
+    ('SAIL ResNet-50', 'frozen', 'Unknown model'), ('ResNet', 'frozen', 'Unknown model'),
+    ('50', 'frozen', 'Unknown model'), ('SAIL*', 'frozen', 'Unknown model'),
 ])
 def test_e6_variant_ok(model, variant, msg):
     out = common(f'e6_variant_ok {shlex.quote(model)} {shlex.quote(variant)}')
@@ -493,9 +506,18 @@ def test_e6_variant_ok(model, variant, msg):
 def test_nc_name_ok():
     for name in ('R', 'E6_v1', 'run-2.b', 'DME_binary_all_split'):
         assert common(f'nc_name_ok RUN_ID {name}').returncode == 0
-    for name in ('', 'a b', 'a/b', '../x', 'x;y', '$x'):
+    for name in ('', 'a b', 'a/b', '../x', 'x;y', '$x', '.', '..', '-x', '.x', '-', '_'):
         out = common(f'nc_name_ok RUN_ID {shlex.quote(name)}')
         assert out.returncode != 0 and 'Bad RUN_ID' in out.stderr
+    for name in ('9', 'x.', 'a_', 'R-'):  # only the first character is restricted further
+        assert common(f'nc_name_ok RUN_ID {name}').returncode == 0
+
+
+def test_nc_in_list():
+    assert common('nc_in_list ResNet-50 "${NCEX_MODELS[@]}"').returncode == 0
+    for value in ('SAIL ResNet-50', 'ResNet', '', 'S*', 'sail'):
+        assert common(f'nc_in_list {shlex.quote(value)} "${{NCEX_MODELS[@]}}"').returncode != 0
+    assert common('nc_in_list x').returncode != 0  # empty list
 
 
 @pytest.mark.parametrize('argv,msg', [
@@ -526,3 +548,219 @@ def test_e6_train_rejects_bad_arguments(argv, msg):
 def test_e6_train_rejects_a_bad_seed_mode():
     out = ncex_run('NCex_E6_train.sh', 'R', 'SAIL', 'frozen', SEED='1952', SEED_MODE='bogus')
     assert out.returncode != 0 and 'CMD torchrun' not in out.stdout
+
+
+
+# --- NCex_E6_eval.sh --------------------------------------------------------------------------------------------------
+E6_DIR = '/orange/ruogu.fang/tienyuchang/RETfound_XAI_results/NCex/E6/R'
+
+
+def e6_eval(*args, **env):
+    return dry_run('NCex_E6_eval.sh', 'R', *args, **env)
+
+
+def parse_e6_argv(cmd):
+    """A captured 'python NCex_E6_eval.py ...' line, parsed by NCex_E6_eval's real parser (fails on stray tokens)."""
+    from NCex_E6_eval import get_args_parser
+    argv = shlex.split(cmd)
+    return get_args_parser().parse_args(argv[argv.index('NCex_E6_eval.py') + 1:])
+
+
+def xai_effective_task(args):
+    """args.task as main_XAI_evaluation.py's __main__ rebuilds it before main(): only the first two '-' fields of --task
+    survive. The block is exec'd from the source (from `study_name = ...` to `main(args, criterion)`), so it cannot drift."""
+    import copy
+    import textwrap
+    from util.multiseed import seed_suffix
+    with open(os.path.join(REPO, 'main_XAI_evaluation.py'), encoding='utf-8') as f:
+        src = f.read()
+    start = src.index("    study_name = args.task.split('-')[0]")
+    end = src.index('    main(args, criterion)', start)
+    ns = {'args': copy.copy(args), 'seed_suffix': seed_suffix}
+    exec(textwrap.dedent(src[start:end]), ns)
+    return ns['args'].task
+
+
+def test_e6_eval_metrics_resume_paths():
+    full = e6_eval('metrics', 'SAIL', 'full', 'test')[0]
+    assert '--resume ' + '/orange/ruogu.fang/tienyuchang/RETfound_results/DME_binary_all_split-IRB2024_v5_all-all-' in full
+    assert 'smp_learnable_alpha-/checkpoint-best.pth' in full and '--split test' in full
+    assert f'--resume {E4_SAIL_UF_DME} ' in full + ' '  # the paper checkpoint (ref_ckpt, original run)
+    seed = e6_eval('metrics', 'SAIL', 'full', 'test', seed=1952)[0]
+    assert 'alphascalar---seg_mask---smp_learnable_alpha--s1952/checkpoint-best.pth' in seed
+    frozen = e6_eval('metrics', 'ResNet-50', 'frozen', 'val')[0]
+    assert '/NCex/E6/R/checkpoints/NCex_E6-ResNet-50-frozen-DME_binary_all_split/checkpoint-best.pth' in frozen
+    assert '--model resnet-50' in frozen
+    assert '--resume' not in e6_eval('metrics', 'SAIL', 'stage1', 'test')[0]
+
+
+def test_e6_eval_metrics_full_baseline_layouts():
+    """full = ref_ckpt: the paper run (bs16) at the default seed, the multi-seed run (bs32 + RUN_SUFFIX) with SEED."""
+    orig = parse_e6_argv(e6_eval('metrics', 'ViT-B16', 'full', 'test')[0])
+    assert orig.resume == (f'{CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-google/vit-base-patch16-224-in21k-OCT-'
+                           'bs16ep50lr5e-4optadamw-defaulteval-trsub0--/checkpoint-best.pth')
+    seed = parse_e6_argv(e6_eval('metrics', 'ViT-B16', 'full', 'test', seed=1952)[0])
+    assert seed.resume == (f'{CKPT_DIR}/DME_binary_all_split-IRB2024_v5_all-all-google/vit-base-patch16-224-in21k-OCT-'
+                           'bs32ep50lr5e-4optadamw-defaulteval-trsub0---s1952/checkpoint-best.pth')
+    assert seed.split_seed == 1952 and seed.data_path == f'{UF_SPLIT}/tune8-eval2-s1952/DME_binary_all_split.csv'
+
+
+def test_e6_eval_metrics_parses():
+    import NCex_E6_eval as e6
+    sail = parse_e6_argv(e6_eval('metrics', 'SAIL', 'segloss1', 'val', seed=1952)[0])
+    assert (sail.mode, sail.model_tag, sail.variant_tag, sail.dataset_tag, sail.split) == \
+        ('run', 'SAIL', 'segloss1', 'DME_binary_all_split', 'val')
+    assert sail.model == 'SMP' and sail.SMPMode == 'fuse' and sail.seg_mask and sail.input_size == 512
+    assert sail.seg_ckpt_path == SEG and sail.finetune == SEG and sail.split_seed == 1952
+    assert sail.data_path == f'{UF_SPLIT}/tune8-eval2-s1952/DME_binary_all_split.csv'
+    assert sail.results_root == '/orange/ruogu.fang/tienyuchang/RETfound_XAI_results' and sail.run_id == 'R'
+    assert sail.nb_classes == 2 and sail.disease_class == 1 and sail.modality == 'OCT'
+    assert sail.img_dir == '/orange/ruogu.fang/tienyuchang/IRB2024_imgs_paired/'
+    assert sail.thickness_dir == '/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/Data/'
+    assert sail.thickness_csv == '/orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/thickness_map.csv'
+    # the part / run name of the metrics row is the directory name of the checkpoint the train job wrote
+    assert sail.resume == f'{E6_CKPT_OUT}/{e6.run_name(sail)}/checkpoint-best.pth'
+    assert e6.run_name(sail) == 'NCex_E6-SAIL-segloss1-DME_binary_all_split-s1952'
+    base = parse_e6_argv(e6_eval('metrics', 'EffNet-B4', 'frozen', 'test', seed=7, mode='train')[0])
+    assert (base.model, base.finetune, base.input_size, base.seed) == ('timm_efficientnet-b4', 'timm_efficientnet-b4',
+                                                                      380, 7)
+    assert base.resume == f'{E6_CKPT_OUT}/{e6.run_name(base)}/checkpoint-best.pth'
+    assert e6.run_name(base).endswith('-seed7') and e6.model_kind(base) == 'baseline'
+    stage1 = parse_e6_argv(e6_eval('metrics', 'SAIL', 'stage1', 'test')[0])
+    assert e6.model_kind(stage1) == 'stage1' and stage1.seg_ckpt_path == SEG
+    assert stage1.resume == e6.get_args_parser().get_default('resume')  # no --resume: the Stage-I net is loaded
+
+
+def test_e6_eval_metrics_commands():
+    cmds = ncex_dry_run('NCex_E6_eval.sh', 'R', 'metrics', 'SAIL', 'frozen', 'test')
+    assert cmds[:2] == ['module load conda', 'conda activate octxai'] and len(cmds) == 3
+    assert cmds[2].startswith('python [TIMM_FUSED_ATTN=0] NCex_E6_eval.py --mode run ')
+
+
+def test_e6_eval_xai_parses():
+    sail = parse_xai_argv(e6_eval('xai', 'SAIL', 'segloss1', 'hirescam')[-1])
+    assert sail.task.startswith('NCex_E6_SAIL_segloss1_DME_binary_all_split-R-XAIhirescam-EVAL') and not sail.save_heatmaps
+    base = parse_xai_argv(e6_eval('xai', 'EffNet-B4', 'frozen', 'hirescam', seed=1952)[-1])
+    assert base.input_size == 380 and base.split_seed == 1952 and base.resume.endswith('-s1952/checkpoint-best.pth')
+
+
+def test_e6_eval_xai_sail_flags():
+    cmd = e6_eval('xai', 'SAIL', 'frozen', 'gradcam++', seed=1952)[-1]
+    a = parse_xai_argv(cmd)
+    assert a.resume == f'{E6_CKPT_OUT}/NCex_E6-SAIL-frozen-DME_binary_all_split-s1952/checkpoint-best.pth'
+    assert (a.model, a.finetune, a.input_size, a.xai, a.step_pixels) == ('SMP', SEG, 512, 'gradcam++', 1024)
+    assert (a.SMPMode, a.smp_fuse_mode, a.smp_alpha, a.smp_size_match, a.fusion_dim, a.align) == \
+        ('fuse', 'weighted_sum', 0.5, 'decoder_to_encoder', 9, 'pre')
+    assert (a.enc_idx, a.dec_idx, a.target_module, a.select_index, a.smp_classifier) == (-2, -1, 'head', -1, 'conv')
+    assert a.seg_mask and a.smp_learnable_alpha and a.output_mask and a.split_seed == 1952
+    assert a.data_path.endswith('/split/tune8-eval2-s1952/DME_binary_all_split.csv')
+    assert a.output_dir == f'{E6_DIR}/xai/output_dir' and a.log_dir == f'{E6_DIR}/xai/output_logs'
+    # the override ends the line, so it wins over the eval script's own --task / --output_dir / --log_dir
+    assert cmd.split()[-7:] == xai_override('SAIL', 'frozen', 'gradcam++')
+    assert cmd.split().count('--task') == 2
+
+
+def xai_override(model, variant, xai):
+    return ['--task', f'NCex_E6_{model.replace("-", "_")}_{variant}_DME_binary_all_split-R-XAI{xai}-EVAL/',
+            '--output_dir', f'{E6_DIR}/xai/output_dir', '--log_dir', f'{E6_DIR}/xai/output_logs', '--no_save_heatmaps']
+
+
+@pytest.mark.parametrize('model,size', [('ResNet-50', 224), ('RETFound', 224), ('EffNet-B4', 380), ('ViT-B16', 224)])
+def test_e6_eval_xai_baseline_step_pixels(model, size):
+    """STEP_PIXELS = the eval input size, as baseline_multirun_XAI_eval_full.sh passes it ($INPUT_SIZE twice)."""
+    cmd = e6_eval('xai', model, 'frozen', 'hirescam', seed=1952)[-1]
+    assert cmd.split()[-7:] == xai_override(model, 'frozen', 'hirescam') and '--split_seed 1952' in cmd
+    a = parse_xai_argv(e6_eval('xai', model, 'frozen', 'hirescam')[-1])
+    m, ft, _ = SPECS[model].split()
+    assert (a.model, a.finetune, a.input_size, a.step_pixels) == (m, ft, size, size)
+    assert a.resume == f'{E6_CKPT_OUT}/NCex_E6-{model}-frozen-DME_binary_all_split/checkpoint-best.pth'
+    full = parse_xai_argv(e6_eval('xai', model, 'full', 'hirescam', seed=1952)[-1])
+    assert full.resume == common_out(f'ref_ckpt {model} DME_binary_all_split', RUN_SUFFIX='-s1952')
+
+
+def test_e6_eval_xai_effective_task_is_unique():
+    """main_XAI_evaluation.py keeps only the first two '-' fields of --task: the effective run / output name must still
+    separate model, variant, dataset, RUN_ID and seed (the draft's 'NCex_E6-<MODEL>-<VARIANT>-...' kept 'NCex_E6-SAIL'
+    only, so every SAIL variant shared one wandb name and output dir)."""
+    runs = [('SAIL', v, {}) for v in ('full', 'frozen', 'segloss1', 'segloss0.3')]
+    runs += [('SAIL', 'frozen', {'seed': 1952}), ('SAIL', 'frozen', {'seed': 7, 'mode': 'train'})]
+    runs += [(m, v, {}) for m in SPECS for v in ('full', 'frozen')] + [('ResNet-50', 'frozen', {'seed': 1952})]
+    tasks = {}
+    for model, variant, env in runs:
+        task = xai_effective_task(parse_xai_argv(e6_eval('xai', model, variant, 'hirescam', **env)[-1]))
+        assert task.startswith(f'NCex_E6_{model.replace("-", "_")}_{variant}_DME_binary_all_split-R-')
+        tasks[(model, variant, tuple(env.items()))] = task
+    assert len(set(tasks.values())) == len(tasks), tasks
+    assert tasks[('SAIL', 'frozen', (('seed', 1952),))].endswith('-s1952')
+    other = xai_effective_task(parse_xai_argv(
+        dry_run('NCex_E6_eval.sh', 'R2', 'xai', 'SAIL', 'frozen', 'hirescam')[-1]))
+    assert other != tasks[('SAIL', 'frozen', ())] and '-R2-' in other
+
+
+def test_e6_xai_task():
+    assert common_out('e6_xai_task R SAIL segloss0.3 DME_binary_all_split hirescam') == \
+        'NCex_E6_SAIL_segloss0.3_DME_binary_all_split-R-XAIhirescam-EVAL/'
+    assert common_out('e6_xai_task E6-v1 ResNet-50 frozen D gradcam++') == 'NCex_E6_ResNet_50_frozen_D-E6_v1-XAIgradcam++-EVAL/'
+
+
+def test_ncex_xai_methods_match_main_xai_evaluation():
+    with open(os.path.join(REPO, 'main_XAI_evaluation.py'), encoding='utf-8') as f:
+        methods = re.findall(r"^\s*(?:el)?if args\.xai == '([^']+)':", f.read(), re.M)
+    assert len(methods) >= 5
+    assert common_out('echo "${NCEX_XAI_METHODS[*]}"').split() == methods
+
+
+def test_e6_eval_merge_select_aggregate():
+    import NCex_E6_eval as e6
+    for stage in ('merge', 'select', 'aggregate'):
+        for env in ({}, {'seed': 1952}):  # not seed-specific: merge spans every seed, so no seed flags even with SEED
+            cmds = e6_eval(stage, **env)
+            assert len(cmds) == 1, cmds
+            a = parse_e6_argv(cmds[0])
+            assert a.mode == stage and a.run_id == 'R'
+            assert a.results_root == '/orange/ruogu.fang/tienyuchang/RETfound_XAI_results'
+            assert '--split_seed' not in cmds[0] and ' --seed ' not in cmds[0]
+            assert a.dataset_tag == ('DME_binary_all_split' if stage == 'select' else '')
+    assert parse_e6_argv(e6_eval('select', 'AMD_binary_all_split')[0]).dataset_tag == 'AMD_binary_all_split'
+    assert e6.get_args_parser().get_default('select_model') == 'SAIL'
+
+
+@pytest.mark.parametrize('argv,msg', [
+    ((), 'usage'),
+    (('R',), 'usage'),
+    (('R', 'bogus'), 'Unknown stage'),
+    (('a b', 'merge'), 'Bad RUN_ID'),
+    (('..', 'merge'), 'Bad RUN_ID'),
+    (('-R', 'merge'), 'Bad RUN_ID'),
+    (('R', 'merge', 'x'), 'usage'),
+    (('R', 'aggregate', 'x'), 'usage'),
+    (('R', 'select', '../D_binary'), 'Bad DATASET'),
+    (('R', 'select', 'AMD_all_split'), 'is not binary'),
+    (('R', 'metrics'), 'usage'),
+    (('R', 'metrics', 'SAIL', 'full'), 'usage'),
+    (('R', 'xai', 'SAIL', 'full'), 'usage'),
+    (('R', 'metrics', 'VGG', 'full', 'test'), 'Unknown model'),
+    (('R', 'metrics', 'SAIL ResNet-50', 'full', 'test'), 'Unknown model'),
+    (('R', 'metrics', 'SAIL', 'nonsense', 'test'), 'Unknown variant'),
+    (('R', 'metrics', 'ResNet-50', 'segloss1', 'test'), 'SAIL only'),
+    (('R', 'metrics', 'SAIL', 'segloss1.0', 'test'), 'Bad seg-loss weight'),
+    (('R', 'metrics', 'ResNet-50', 'stage1', 'test'), 'stage1'),
+    (('R', 'xai', 'SAIL', 'stage1', 'hirescam'), 'stage1'),
+    (('R', 'metrics', 'SAIL', 'full', 'train'), 'Bad split'),
+    (('R', 'metrics', 'SAIL', 'full', 'TEST'), 'Bad split'),
+    (('R', 'metrics', 'SAIL', 'full', 'test', 'DME binary'), 'Bad DATASET'),
+    (('R', 'metrics', 'SAIL', 'full', 'test', '.'), 'Bad DATASET'),
+    (('R', 'metrics', 'SAIL', 'full', 'test', 'AMD_all_split'), 'is not binary'),
+    (('R', 'xai', 'SAIL', 'full', 'gradcam+'), 'Unknown XAI'),
+    (('R', 'xai', 'SAIL', 'full', 'HiResCAM'), 'Unknown XAI'),
+    (('R', 'xai', 'ViT-B16', 'frozen', 'hirescam', 'AMD_all_split'), 'is not binary'),
+])
+def test_e6_eval_rejects_bad_arguments(argv, msg):
+    out = ncex_run('NCex_E6_eval.sh', *argv)
+    assert out.returncode != 0 and msg in out.stderr
+    assert not any(l.startswith(('CMD python', 'CMD conda', 'CMD module')) for l in out.stdout.splitlines())
+
+
+def test_e6_eval_rejects_a_bad_seed_mode():
+    out = ncex_run('NCex_E6_eval.sh', 'R', 'metrics', 'SAIL', 'full', 'test', SEED='1952', SEED_MODE='bogus')
+    assert out.returncode != 0 and 'CMD python' not in out.stdout
