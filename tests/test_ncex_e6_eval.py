@@ -54,6 +54,33 @@ def test_linear_cka():
     assert linear_cka(x + 5.0, x) == pytest.approx(1.0, abs=1e-6)         # centred
 
 
+def reference_debiased_cka(x, y):
+    """Kornblith et al.'s cka(gram_linear(x), gram_linear(y), debiased=True): center_gram(unbiased=True), then the
+    normalised Frobenius product. Written independently of NCex_E6_eval."""
+    def center_gram(gram):
+        gram, n = gram.copy(), gram.shape[0]
+        np.fill_diagonal(gram, 0)
+        means = gram.sum(0) / (n - 2)
+        means -= means.sum() / (2 * (n - 1))
+        gram -= means[:, None] + means[None, :]
+        np.fill_diagonal(gram, 0)
+        return gram
+    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    kc, lc = center_gram(x @ x.T), center_gram(y @ y.T)
+    return float((kc * lc).sum() / (np.linalg.norm(kc) * np.linalg.norm(lc)))
+
+
+def test_debiased_cka_matches_reference_on_non_zero_mean_features():
+    """Post-ReLU GAP features have a non-zero mean, where every HSIC_u term matters."""
+    torch.manual_seed(0)
+    a = torch.relu(torch.randn(40, 16)) + 2
+    b = a @ torch.randn(16, 12) + 0.5 * torch.randn(40, 12) + 1
+    c = torch.relu(torch.randn(40, 24)) + 3                                # unrelated
+    for x, y in [(a, b), (a, c), (b, c)]:
+        assert debiased_cka(x, y) == pytest.approx(reference_debiased_cka(x, y), abs=1e-9)
+    assert debiased_cka(a + 5, b - 3) == pytest.approx(debiased_cka(a, b), abs=1e-6)   # translation invariance
+
+
 def test_debiased_cka():
     torch.manual_seed(0)
     x = torch.randn(200, 2048)

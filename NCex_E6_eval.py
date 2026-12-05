@@ -131,6 +131,8 @@ def debiased_cka(x, y):
     n = x.shape[0]
     if n < 4:
         return float('nan')
+    x = x - x.mean(0, keepdim=True)   # HSIC_u is shift-invariant; centring only improves conditioning
+    y = y - y.mean(0, keepdim=True)
     k, l = x @ x.T, y @ y.T
     k.fill_diagonal_(0)
     l.fill_diagonal_(0)
