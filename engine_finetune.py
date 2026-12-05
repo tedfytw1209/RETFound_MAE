@@ -98,9 +98,14 @@ def train_one_epoch(
     max_norm: float = 0,
     mixup_fn: Optional[Mixup] = None,
     log_writer=None,
-    args=None
+    args=None,
+    seg_criterion=None
 ):
-    """Train the model for one epoch."""
+    """Train the model for one epoch.
+
+    seg_criterion (SMP fuse only): callable(seg, samples) on the model's return_seg output, added to the class loss
+    as args.seg_distill_weight * seg_criterion(...); loss_cls / loss_seg are then logged next to loss.
+    """
     model.train(True)
     if getattr(args, 'frozen_eval', False):
         set_frozen_eval(model.module if hasattr(model, 'module') else model)
@@ -125,7 +130,10 @@ def train_one_epoch(
             samples, targets = mixup_fn(samples, targets)
         
         with torch.cuda.amp.autocast(enabled=use_amp):
-            outputs = model(**samples) if isinstance(samples, dict) else model(samples)
+            if seg_criterion is not None:
+                outputs, seg_out = model(samples, return_seg=True)
+            else:
+                outputs = model(**samples) if isinstance(samples, dict) else model(samples)
             if hasattr(outputs, 'logits'):
                 outputs = outputs.logits
             elif isinstance(outputs, dict) and 'logits' in outputs:
@@ -137,6 +145,9 @@ def train_one_epoch(
                 torch.cuda.empty_cache()
                 continue  # skip accumulation and metric logging for this batch
             loss = criterion(outputs, targets)
+            if seg_criterion is not None:
+                loss_cls, loss_seg = loss, seg_criterion(seg_out, samples)
+                loss = loss_cls + args.seg_distill_weight * loss_seg
             
             # Add regularization loss if specified
             if hasattr(args, 'l1_reg') and hasattr(args, 'l2_reg'):
@@ -161,6 +172,8 @@ def train_one_epoch(
         
         torch.cuda.synchronize()
         metric_logger.update(loss=loss_value)
+        if seg_criterion is not None:
+            metric_logger.update(loss_cls=loss_cls.item(), loss_seg=loss_seg.item())
         min_lr = 10.
         max_lr = 0.
         for group in optimizer.param_groups:

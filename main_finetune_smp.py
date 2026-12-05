@@ -257,6 +257,10 @@ def get_args_parser():
     parser.add_argument('--smp_classifier', type=str, default='linear',
                         choices=["linear", "conv"],
                         help='SMP classifier type ("linear", "conv") (default: "linear")')
+    parser.add_argument('--seg_distill_weight', type=float, default=0.0,
+                        help='SMP fuse: λ of the Stage-I segmentation loss (SMP/seg_distill.py) added to CE; 0 = off')
+    parser.add_argument('--seg_teacher_ckpt', type=str, default='',
+                        help='Stage-I checkpoint of the distillation teacher (default: --finetune)')
 
     return parser
 
@@ -968,6 +972,15 @@ def main(args, criterion):
             log_writer.close()
         exit(0)
 
+    # Stage-I seg loss (NCex E6 remedy 2); the teacher lives in the loss, never on args/model (both are checkpointed)
+    seg_criterion = None
+    if args.seg_distill_weight > 0:   # SMP + fuse checked in __main__
+        from SMP.seg_distill import SegDistillLoss, load_stage1_unet
+        teacher_ckpt = args.seg_teacher_ckpt or args.finetune
+        seg_criterion = SegDistillLoss(load_stage1_unet(teacher_ckpt, SMPConfig.ENCODER, SMPConfig.SEG_CLASSES,
+                                                        seg_arch=SMPConfig.SEG_ARCH)).to(device)
+        print(f"Seg distillation: weight {args.seg_distill_weight}, teacher {teacher_ckpt}")
+
     print(f"Start training for {args.epochs} epochs")
     print(f"Number of training samples: {len(dataset_train)}")
     print(f"Number of validation samples: {len(dataset_val)}")
@@ -985,7 +998,8 @@ def main(args, criterion):
             exp_lr_scheduler,
             args.clip_grad, mixup_fn,
             log_writer=log_writer,
-            args=args
+            args=args,
+            seg_criterion=seg_criterion
         )
 
         val_stats, val_score = evaluate(data_loader_val, model, device, args, epoch, mode='val',
@@ -1069,6 +1083,13 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.frozen_eval and not args.fix_extractor:
         raise ValueError('--frozen_eval needs --fix_extractor')
+    if args.seg_distill_weight < 0:
+        raise ValueError('--seg_distill_weight must be >= 0')
+    if args.seg_distill_weight > 0:
+        if not args.model.startswith('SMP') or args.SMPMode != 'fuse':
+            raise ValueError('--seg_distill_weight needs --model SMP --SMPMode fuse')
+        if not (args.seg_teacher_ckpt or args.finetune):
+            raise ValueError('--seg_distill_weight needs a Stage-I checkpoint (--seg_teacher_ckpt or --finetune)')
     # non-original seeds get a -s<k> / -seed<k> suffix: output dir and wandb run name both follow args.task
     args.task = apply_seed_suffix(args.task, args.split_seed, args.seed, parser.get_default('seed'))
 
