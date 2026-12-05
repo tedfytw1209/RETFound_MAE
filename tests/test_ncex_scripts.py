@@ -850,3 +850,29 @@ def test_submit_all_resubmits_a_dead_merge_and_the_select_queued_behind_it():
     sel = [l for l in err if l.startswith('[dry] sbatch --job-name=NCex_E6_select_R ')]
     assert len(sel) == 1 and '--dependency=afterok:dry_NCex_E6_merge_R ' in sel[0]
     assert any(l.startswith('[dry] sbatch --job-name=NCex_E6_merge_R ') for l in err)
+
+
+def _submit_all_run(stubs='', **env):
+    return subprocess.run(['bash', '-c', NCEX_STUBS + stubs + 'bash NC_submit_all.sh default'], cwd=REPO, text=True,
+                          capture_output=True, check=True,
+                          env=_ncex_env(DRY_RUN='1', RESULTS_ROOT_OVERRIDE='/nonexistent', E6_RUN_ID='R', EXPS='E6',
+                                        LAMBDAS='1', **env))
+
+
+def test_submit_all_max_slurm_stops_at_the_limit_and_counts_the_rest():
+    # 3 jobs of ours already queued: 7 more fit under MAX_SLURM=10, the rest is left for a rerun
+    queue = 'squeue(){ case "$*" in *"-o %i") printf "1\n2\n3\n" ;; esac; }; export -f squeue; '
+    out = _submit_all_run(queue, MAX_SLURM='10')
+    sub = [l for l in out.stderr.splitlines() if l.startswith('[dry] sbatch')]
+    assert len(sub) == 7 and '[limit] ' in out.stderr
+    assert '7 submitted' in out.stdout and 'left: MAX_SLURM=10 reached' in out.stdout
+    assert len(_submit_all_run(queue).stderr.split('[dry] sbatch')) - 1 > 7   # MAX_SLURM unset: no limit
+
+
+def test_submit_all_notes_a_resubmission_after_a_failed_attempt():
+    acct = ('sacct(){ echo "NCex_E6_train_SAIL_frozen_orig_R|FAILED|12|"; '
+            'echo "NCex_E6_metrics_SAIL_full_val_orig_R|COMPLETED|13|"; }; export -f sacct; ')
+    out = _submit_all_run(acct)
+    assert '[resume] NCex_E6_train_SAIL_frozen_orig_R: last attempt FAILED -> resubmitted' in out.stderr
+    assert '[resume] NCex_E6_metrics_SAIL_full_val_orig_R: an earlier job COMPLETED but its output is missing' in out.stderr
+    assert '(2 of them rerun' in out.stdout

@@ -137,6 +137,16 @@ nc_submit() {
     if command -v squeue >/dev/null 2>&1 && squeue -u "${USER:-$(whoami)}" -h -o %j | grep -Fxq -- "$name"; then
         echo "[skip] queued: $name" >&2; return 0
     fi
+    # NC_LIMIT (NC_submit_all.sh's MAX_SLURM; a shell variable, so the job scripts never see it): no new job once this
+    # user's queue (pending + running; in a dry run plus the NC_DRY_SUBMITTED jobs it would have added) holds that many
+    if [ "${NC_LIMIT:-0}" -gt 0 ]; then
+        local count
+        count=$(nc_queue_count)
+        [ "${DRY_RUN:-0}" = "1" ] && count=$((count + ${NC_DRY_SUBMITTED:-0}))
+        if [ "$count" -ge "${NC_LIMIT}" ]; then
+            echo "[limit] $name: $count jobs in the queue >= MAX_SLURM=${NC_LIMIT}" >&2; return 3
+        fi
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then echo "[dry] sbatch --job-name=$name $*" >&2; echo "dry_${name}"; return 0; fi
     if ! jid=$(sbatch --parsable --job-name="$name" "$@"); then
         echo "[error] sbatch failed: $name" >&2; return 1
@@ -144,6 +154,11 @@ nc_submit() {
     jid=${jid%%;*}   # --parsable prints <id> or <id>;<cluster>
     if [ -z "$jid" ]; then echo "[error] sbatch printed no job id: $name" >&2; return 1; fi
     echo "$jid"
+}
+# nc_queue_count: number of this user's jobs in the queue (pending + running); 0 without squeue
+nc_queue_count() {
+    command -v squeue >/dev/null 2>&1 || { echo 0; return 0; }
+    squeue -u "${USER:-$(whoami)}" -h -o %i 2>/dev/null | grep -c .
 }
 # dep_flag <job ids...>: --dependency=afterok:<id>:<id> over the non-empty ids, nothing if there are none
 dep_flag() {

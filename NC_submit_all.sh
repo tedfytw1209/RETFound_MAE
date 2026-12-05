@@ -23,6 +23,13 @@
 #      DATASET=DME_binary_all_split  LAMBDAS="0.1 0.3 1 3 10"  SEEDS="1952 5235 8234 8386"  SEED_MODE=split
 #      XAI_METHODS="hirescam" (empty: no xai jobs)  E6_LAMBDA=<λ> (seeds; overrides selected_lambda.txt)
 #      DRY_RUN=1 (print the sbatch lines, submit nothing)  RERUN_DONE=1 (resubmit finished jobs)
+#      MAX_SLURM=N (0 = no limit, the default; as multiseed_run_all.sh): never let your queue (squeue, pending +
+#                  running, every job of yours) go above N. At the limit nothing more is submitted and the rest is
+#                  counted as left; rerun the same command later to go on (finished and queued jobs are skipped, queued
+#                  ids still feed the dependencies). Dependent jobs wait in the queue (pending) and count too. The E4
+#                  launcher goes as one block (when the queue is below N) and may pass N by its own jobs.
+#      SACCT_DAYS=30   how far back sacct is read for the [resume] notes (a job resubmitted after a FAILED / TIMEOUT /
+#                      CANCELLED / OUT_OF_MEMORY attempt, or COMPLETED without its output)
 #      RESULTS_ROOT_OVERRIDE, SAIL_EPOCHS, BASE_EPOCHS (NCex_sbatch_common.sh; exported, so the jobs see them too)
 # Every argument (ids, dataset, λ, seeds, XAI methods, SEED_MODE) is checked here, before anything is submitted.
 #
@@ -67,6 +74,8 @@ LAMBDAS=${LAMBDAS:-0.1 0.3 1 3 10}
 SEEDS=${SEEDS:-1952 5235 8234 8386}
 SEED_MODE=${SEED_MODE:-split}
 XAI_METHODS=${XAI_METHODS-hirescam}
+MAX_SLURM=${MAX_SLURM:-0}
+SACCT_DAYS=${SACCT_DAYS:-30}
 E6_DIR=${RESULTS_ROOT}/NCex/E6/${E6_RUN_ID}
 
 usage() { sed -n '6,20p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
@@ -90,6 +99,9 @@ for P in ${E5_RUN_IDS}; do
     nc_name_ok "E5 id" "${P%%:*}" || exit 1
     [[ "$P" == *:* ]] && nc_in_list "${P#*:}" retina background || die "Bad E5_RUN_IDS entry '$P' (<id>:retina|background)"
 done
+[[ "${MAX_SLURM}" =~ ^[0-9]+$ ]] || die "MAX_SLURM must be a non-negative integer (0 = no limit), got '${MAX_SLURM}'"
+[[ "${SACCT_DAYS}" =~ ^[0-9]+$ ]] || die "SACCT_DAYS must be a non-negative integer, got '${SACCT_DAYS}'"
+NC_LIMIT=${MAX_SLURM}   # read by nc_submit; a plain shell variable, so E4's launcher (its own bash) is not capped
 [ -n "${LAMBDAS// /}" ] || die "LAMBDAS is empty"
 for L in ${LAMBDAS}; do
     lambda_ok "$L" || die "Bad λ '$L' in LAMBDAS (> 0, written canonically: 0.3 1 2.5, not .3 0.30 1.0)"
@@ -105,6 +117,22 @@ done
 seed_env "" || exit 1   # back to the original seed
 
 # ── submission helpers ──
+# every attempt of our NCex jobs, as name|state|jobid (sacct keeps cancelled / failed / timed-out ones too)
+SACCT_ROWS=""
+if [ "${MODE}" != "check" ] && command -v sacct >/dev/null 2>&1; then
+    SACCT_ROWS=$(sacct -u "${USER:-$(whoami)}" -X -n -P -S "now-${SACCT_DAYS}days" --format=JobName,State,JobID 2>/dev/null |
+        grep '^NCex_')
+elif [ "${MODE}" != "check" ]; then
+    echo "[NC_submit_all] sacct not found: the [resume] notes are off" >&2
+fi
+# job_state <name>: "completed" if any attempt COMPLETED, else the state of its newest attempt (CANCELLED, FAILED,
+# OUT_OF_MEMORY, TIMEOUT, NODE_FAIL, ...), else "none" (as multiseed_run_all.sh)
+job_state() {
+    printf '%s
+' "${SACCT_ROWS}" | awk -F'|' -v n="$1" '
+        $1 == n { split($2, s, " "); if (s[1] == "COMPLETED") done = 1; if ($3 + 0 >= last) { last = $3 + 0; st = s[1] } }
+        END { if (done) print "completed"; else if (st != "") print st; else print "none" }'
+}
 TALLY=$(mktemp) || exit 1
 FRESH=$(mktemp) || exit 1   # ids submitted by this call (submit runs in a subshell, so a file)
 trap 'rm -f "${TALLY}" "${FRESH}"' EXIT
@@ -112,7 +140,8 @@ trap 'rm -f "${TALLY}" "${FRESH}"' EXIT
 # upstream ids (dep_flag); with any upstream id the done-test is dropped. Prints the job id: the new one, the queued
 # one(s) when a job of that name is already queued, nothing when done. Fails when sbatch fails.
 submit() {
-    local name=$1 done_test=$2 ups=$3 dep jid log rc cancel="" ids u
+    local name=$1 done_test=$2 ups=$3 dep jid log rc cancel="" ids u state
+    if grep -qx limit "${TALLY}"; then echo left >> "${TALLY}"; return 0; fi   # MAX_SLURM reached: left for a rerun
     dep=$(dep_flag ${ups})
     shift 3
     [ -n "${dep}" ] && done_test=""
@@ -143,14 +172,25 @@ submit() {
         fi
     fi
     log=$(mktemp) || return 1
+    local NC_DRY_SUBMITTED
+    NC_DRY_SUBMITTED=$(grep -c '^submitted$' "${TALLY}")   # nc_submit's MAX_SLURM count in a dry run
     # DRY_RUN cancels nothing, so nc_submit (in this subshell) must not count the cancelled jobs as queued
     jid=$([ -n "${cancel}" ] && [ "${DRY_RUN:-0}" = "1" ] && squeue() { :; }
           nc_submit "${name}" "${done_test}" ${dep} "$@" 2>"${log}"); rc=$?
     cat "${log}" >&2
+    if [ ${rc} -eq 3 ]; then printf 'limit
+left
+' >> "${TALLY}"; rm -f "${log}"; return 0; fi   # MAX_SLURM reached
     if [ ${rc} -ne 0 ]; then rm -f "${log}"; return 1; fi
     if [ -n "${jid}" ]; then
         echo submitted >> "${TALLY}"
         echo "${jid}" >> "${FRESH}"
+        state=$(job_state "${name}")
+        if [ "${state}" = "completed" ] && [ -z "${dep}" ] && [ "${RERUN_DONE:-0}" != "1" ]; then
+            echo "[resume] ${name}: an earlier job COMPLETED but its output is missing -> resubmitted" >&2; echo resumed >> "${TALLY}"
+        elif [ "${state}" != "completed" ] && [ "${state}" != "none" ]; then
+            echo "[resume] ${name}: last attempt ${state} -> resubmitted" >&2; echo resumed >> "${TALLY}"
+        fi
     elif grep -q '^\[skip\] queued' "${log}"; then
         echo queued >> "${TALLY}"
         jid=$(squeue -u "${USER:-$(whoami)}" -h -n "${name}" -o %i 2>/dev/null | tr '\n' ' ')
@@ -171,6 +211,13 @@ submit_e4() {
     fi
     if command -v squeue >/dev/null 2>&1 && squeue -u "${USER:-$(whoami)}" -h -o %j | grep -q '^NCex_E4_'; then
         echo "[skip] queued: E4 (NCex_E4_* jobs in the queue)" >&2; echo queued >> "${TALLY}"; return 0
+    fi
+    if grep -qx limit "${TALLY}"; then echo left >> "${TALLY}"; return 0; fi
+    if [ "${MAX_SLURM}" -gt 0 ] && [ "$(nc_queue_count)" -ge "${MAX_SLURM}" ]; then
+        echo "[limit] E4 ${E4_RUN_ID}: $(nc_queue_count) jobs in the queue >= MAX_SLURM=${MAX_SLURM}" >&2
+        printf 'limit
+left
+' >> "${TALLY}"; return 0
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         echo "[dry] RUN_ID=${E4_RUN_ID} bash NCex_E4_sanity.sh" >&2
@@ -303,9 +350,13 @@ check_paths() {
 }
 
 summary() {
-    local s d qd
+    local s d qd r l
     s=$(grep -c '^submitted$' "${TALLY}"); d=$(grep -c '^done$' "${TALLY}"); qd=$(grep -c '^queued$' "${TALLY}")
-    echo "NC_submit_all ${MODE}${DRY_RUN:+ (DRY_RUN=${DRY_RUN})}: ${s} submitted, ${d} skipped (done), ${qd} skipped (queued)"
+    r=$(grep -c '^resumed$' "${TALLY}"); l=$(grep -c '^left$' "${TALLY}")
+    echo "NC_submit_all ${MODE}${DRY_RUN:+ (DRY_RUN=${DRY_RUN})}: ${s} submitted (${r} of them rerun after a failed /"         "cancelled / incomplete attempt), ${d} skipped (done), ${qd} skipped (queued)"
+    if grep -qx limit "${TALLY}"; then
+        echo "  ${l} left: MAX_SLURM=${MAX_SLURM} reached, rerun the same command later to continue"
+    fi
     if [ "${MODE}" = "default" ]; then
         nc_in_list E4 ${EXPS} && echo "  E4  ${RESULTS_ROOT}/NCex/E4/${E4_RUN_ID}/sanity.csv"
         if nc_in_list E5 ${EXPS}; then
