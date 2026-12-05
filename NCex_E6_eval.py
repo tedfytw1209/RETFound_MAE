@@ -82,7 +82,7 @@ def get_args_parser():
                         help='run: at most this many images, the first max_images // n_classes of each class '
                              '(0 = all; smoke tests)')
     parser.add_argument('--n_examples', default=4, type=int,
-                        help='run (test split, seg variants): example grids image | GT | Stage I | variant')
+                        help='run (seg variants, any split): example grids image | GT | Stage I | variant')
     return parser
 
 
@@ -336,7 +336,7 @@ def _run(args, out_dir, part, kind):
     probs, preds, labels, per_image = [], [], [], []
     feats_t, feats_s = {k: [] for k in CKA_LAYERS}, {k: [] for k in CKA_LAYERS}
     gt_values, examples = set(), []
-    want_examples = args.n_examples if (args.split == 'test' and student is not None) else 0
+    want_examples = args.n_examples if student is not None else 0
     for b, (xb, yb, idx, gt, has_gt) in enumerate(loader):
         xb = xb.to(args.device)
         gts = [gt[i].numpy() if has_gt[i] else None for i in range(xb.shape[0])]

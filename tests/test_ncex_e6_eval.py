@@ -344,7 +344,7 @@ def test_run_stage1_and_sail_frozen(e6_env, monkeypatch):
     assert r['run'] == 'NCex_E6-SAIL-frozen-DME-s1952' and base_name(r['run']) == 'NCex_E6-SAIL-frozen-DME'
     assert np.isfinite(r['auroc']) and 0 <= r['acc'] <= 1
     assert r['dice_vs_stage1'] == 1.0 and r['cka_enc-2'] == pytest.approx(1.0) and r['resume'] == 'sail.pth'
-    assert not (out / 'examples' / 'NCex_E6-SAIL-frozen-DME-s1952-val.png').exists()   # examples: test split only
+    assert (out / 'examples' / 'NCex_E6-SAIL-frozen-DME-s1952-val.png').exists()   # examples: every split
 
 
 def test_run_cka_spans_batches(e6_env, monkeypatch):
