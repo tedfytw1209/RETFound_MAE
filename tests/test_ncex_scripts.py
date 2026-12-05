@@ -674,17 +674,17 @@ def test_e6_eval_xai_baseline_step_pixels(model, size):
     m, ft, _ = SPECS[model].split()
     assert (a.model, a.finetune, a.input_size, a.step_pixels) == (m, ft, size, size)
     assert a.resume == f'{E6_CKPT_OUT}/NCex_E6-{model}-frozen-DME_binary_all_split/checkpoint-best.pth'
-    full = parse_xai_argv(e6_eval('xai', model, 'full', 'hirescam', seed=1952)[-1])
-    assert full.resume == common_out(f'ref_ckpt {model} DME_binary_all_split', RUN_SUFFIX='-s1952')
+    seed = parse_xai_argv(e6_eval('xai', model, 'frozen', 'hirescam', seed=1952)[-1])
+    assert seed.resume == f'{E6_CKPT_OUT}/NCex_E6-{model}-frozen-DME_binary_all_split-s1952/checkpoint-best.pth'
 
 
 def test_e6_eval_xai_effective_task_is_unique():
     """main_XAI_evaluation.py keeps only the first two '-' fields of --task: the effective run / output name must still
     separate model, variant, dataset, RUN_ID and seed (the draft's 'NCex_E6-<MODEL>-<VARIANT>-...' kept 'NCex_E6-SAIL'
     only, so every SAIL variant shared one wandb name and output dir)."""
-    runs = [('SAIL', v, {}) for v in ('full', 'frozen', 'segloss1', 'segloss0.3')]
+    runs = [('SAIL', v, {}) for v in ('frozen', 'segloss1', 'segloss0.3')]
     runs += [('SAIL', 'frozen', {'seed': 1952}), ('SAIL', 'frozen', {'seed': 7, 'mode': 'train'})]
-    runs += [(m, v, {}) for m in SPECS for v in ('full', 'frozen')] + [('ResNet-50', 'frozen', {'seed': 1952})]
+    runs += [(m, 'frozen', {}) for m in SPECS] + [('ResNet-50', 'frozen', {'seed': 1952})]
     tasks = {}
     for model, variant, env in runs:
         task = xai_effective_task(parse_xai_argv(e6_eval('xai', model, variant, 'hirescam', **env)[-1]))
@@ -751,8 +751,10 @@ def test_e6_eval_merge_select_aggregate():
     (('R', 'metrics', 'SAIL', 'full', 'test', 'DME binary'), 'Bad DATASET'),
     (('R', 'metrics', 'SAIL', 'full', 'test', '.'), 'Bad DATASET'),
     (('R', 'metrics', 'SAIL', 'full', 'test', 'AMD_all_split'), 'is not binary'),
-    (('R', 'xai', 'SAIL', 'full', 'gradcam+'), 'Unknown XAI'),
-    (('R', 'xai', 'SAIL', 'full', 'HiResCAM'), 'Unknown XAI'),
+    (('R', 'xai', 'SAIL', 'frozen', 'gradcam+'), 'Unknown XAI'),
+    (('R', 'xai', 'SAIL', 'frozen', 'HiResCAM'), 'Unknown XAI'),
+    (('R', 'xai', 'SAIL', 'full', 'hirescam'), 'xai on full is not run by E6'),
+    (('R', 'xai', 'ResNet-50', 'full', 'hirescam'), 'xai on full is not run by E6'),
     (('R', 'xai', 'ViT-B16', 'frozen', 'hirescam', 'AMD_all_split'), 'is not binary'),
 ])
 def test_e6_eval_rejects_bad_arguments(argv, msg):

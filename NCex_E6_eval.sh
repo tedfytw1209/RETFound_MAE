@@ -24,7 +24,10 @@
 #            segloss<λ>  NCex_E6_train.sh --seg_distill_weight λ (SAIL)   }   <DATASET>)/checkpoint-best.pth
 #            stage1      metrics only, MODEL=SAIL: the Stage-I seg network itself (--seg_ckpt_path), no --resume
 #   SPLIT    val | test (select reads val, aggregate reads test)
-#   XAI      one of NCEX_XAI_METHODS (main_XAI_evaluation.py --xai), e.g. hirescam
+#   XAI      one of NCEX_XAI_METHODS (main_XAI_evaluation.py --xai), e.g. hirescam. xai runs frozen | segloss<λ> only:
+#            full is the reference checkpoint, already XAI-evaluated by the paper / multiseed_run_all.sh evals (read those);
+#            an E6 xai run on it would match their wandb done-key (util/multiseed.py: config resume|xai|data_path) and
+#            make multiseed_run_all.sh skip its own eval, so it is rejected
 #   RUN_ID, DATASET  letters, digits, . _ - (nc_name_ok); DATASET binary (--nb_classes 2 is hardcoded)
 #   Every check runs before nc_setup_job / conda / python, so a bad call fails at once; NC_submit_all.sh can run the
 #   same NCex_sbatch_common.sh checks (nc_name_ok, e6_variant_ok, nc_in_list) on the login node before submitting.
@@ -36,6 +39,8 @@
 #            metric cache: the cache is keyed on the task name). main_XAI_evaluation.py rebuilds the task from its first
 #            two '-' fields, hence e6_xai_task's form; wandb project RETFound_MAE_XAI_Evaluation, run name e.g.
 #            NCex_E6_SAIL_frozen_DME_binary_all_split-<RUN_ID>-best_model_multiclass_resnet50_new-hirescam-fuse-...-s1952
+#            e6_xai_task turns '-' into '_': a RUN_ID / DATASET spelled a-b and one spelled a_b share a wandb run name
+#            (their output dirs, <E6 dir>/xai/, stay separate)
 # multi-seed: SEED=<k> [SEED_MODE=split|train] sbatch ... for metrics / xai (multiseed_env.sh: split CSV, seed flags
 #             and RUN_SUFFIX of the checkpoint). merge / select / aggregate take no seed flags: merge reads every
 #             seed's part, select uses the original seed's val rows, aggregate groups the test rows over seeds.
@@ -72,6 +77,10 @@ case "${STAGE}" in
         else
             e6_variant_ok "${MODEL_TAG}" "${VARIANT}" || exit 1
         fi
+        if [ "${STAGE}" = "xai" ] && [ "${VARIANT}" = "full" ]; then
+            echo "xai on full is not run by E6: full is the reference checkpoint (ref_ckpt), already XAI-evaluated by the"                  "paper / multiseed_run_all.sh evals; use those results. (An E6 run on the same checkpoint, CSV and method"                  "would make multiseed_run_all.sh treat its own eval as done: util/multiseed.py matches wandb runs on"                  "config resume|xai|data_path.)" >&2
+            exit 1
+        fi
         if [ "${STAGE}" = "metrics" ]; then
             SPLIT=${ARG}
             case "${SPLIT}" in val|test) ;; *) echo "Bad split '${SPLIT}' (val|test)" >&2; exit 1 ;; esac
@@ -100,7 +109,8 @@ if [ "${STAGE}" = "metrics" ] || [ "${STAGE}" = "xai" ]; then
     case "${VARIANT}" in
         stage1) CKPT="" ;;
         full)   CKPT=$(ref_ckpt "${MODEL_TAG}" "${DATASET}") || exit 1 ;;
-        *)      CKPT="$(e6_ckpt_dir "${RUN_ID}" "${MODEL_TAG}" "${VARIANT}" "${DATASET}")/checkpoint-best.pth" ;;
+        *)      CKPT=$(e6_ckpt_dir "${RUN_ID}" "${MODEL_TAG}" "${VARIANT}" "${DATASET}") || exit 1
+                CKPT="${CKPT}/checkpoint-best.pth" ;;
     esac
 fi
 

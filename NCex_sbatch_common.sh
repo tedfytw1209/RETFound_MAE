@@ -72,7 +72,8 @@ e6_task()      { echo "NCex_E6-$1-$2-$3"; }                                     
 e6_ckpt_dir()  { echo "$(e6_ckpt_root "$1")/$(e6_task "$2" "$3" "$4")${RUN_SUFFIX}"; }  # <RUN_ID> <MODEL> <VARIANT> <DATASET>; RUN_SUFFIX: multiseed_env.sh
 # e6_xai_task <RUN_ID> <MODEL> <VARIANT> <DATASET> <XAI>: the --task override of the E6 XAI eval. main_XAI_evaluation.py
 # keeps only the first two '-' fields of --task (study, data type) and rebuilds the rest from the model flags, then
-# appends the seed: so field 1 = the E6 run (model, variant, dataset) and field 2 = RUN_ID, each with '-' -> '_'
+# appends the seed: so field 1 = the E6 run (model, variant, dataset) and field 2 = RUN_ID, each with '-' -> '_'.
+# So a RUN_ID / DATASET spelled a-b and one spelled a_b share the wandb run name (their output dirs stay separate)
 e6_xai_task() { local t; t=$(e6_task "$2" "$3" "$4"); echo "${t//-/_}-${1//-/_}-XAI$5-EVAL/"; }
 # --xai values main_XAI_evaluation.py implements (its if/elif chain; tests pin the two lists together)
 NCEX_XAI_METHODS=(rise attn gradcam gradcamv2 scorecam hirescam gradcam++ crp lxt tf_attr)
