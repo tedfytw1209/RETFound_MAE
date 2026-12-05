@@ -24,12 +24,13 @@ def baseline_models():
     }
 
 
-def tiny_sail():
-    return SMPClassifier(seg_arch='Unet', encoder_name='resnet18', encoder_weights=None, in_channels=3, num_classes=2,
-                         seg_classes=9, seg_activation='softmax', mode='fuse', fuse_mode='weighted_sum', fusion_dim=9,
-                         align='pre', learnable_alpha=True, alpha=0.5, alpha_type='scalar', pretrained_seg_ckpt='na',
-                         dropout=0.0, size_match='decoder_to_encoder', use_mask=True, enc_idx=-2, dec_idx=-1,
-                         smp_classifier='conv')
+def tiny_sail(**overrides):
+    kw = dict(seg_arch='Unet', encoder_name='resnet18', encoder_weights=None, in_channels=3, num_classes=2,
+              seg_classes=9, seg_activation='softmax', mode='fuse', fuse_mode='weighted_sum', fusion_dim=9,
+              align='pre', learnable_alpha=True, alpha=0.5, alpha_type='scalar', pretrained_seg_ckpt='na',
+              dropout=0.0, size_match='decoder_to_encoder', use_mask=True, enc_idx=-2, dec_idx=-1,
+              smp_classifier='conv')
+    return SMPClassifier(**{**kw, **overrides})
 
 
 def head_names(model):
@@ -74,6 +75,26 @@ def test_A5_sail_seg_head_ends_in_softmax():
     torch.testing.assert_close(seg.sum(1), torch.ones(1, 64, 64), atol=1e-4, rtol=0)
 
 
+@pytest.mark.parametrize('overrides', [{}, {'use_mask': False}, {'mask_softmax': True, 'ignore_background': True}])
+@pytest.mark.parametrize('mode_dict', [False, True])
+def test_return_seg_leaves_default_output_unchanged(overrides, mode_dict):
+    torch.manual_seed(0)
+    model, x = tiny_sail(**overrides).eval(), torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        out, (out_seg, seg) = model(x, mode_dict=mode_dict), model(x, mode_dict=mode_dict, return_seg=True)
+        full_seg = model.seg_model.segmentation_head(model.seg_model.decoder(model.seg_model.encoder(x)))
+    torch.testing.assert_close(out_seg, out, rtol=0, atol=0)
+    torch.testing.assert_close(seg, full_seg, rtol=0, atol=0)   # all 9 classes, before mask_softmax/ignore_background
+
+
+@pytest.mark.parametrize('mode', ['enc', 'dec'])
+def test_return_seg_needs_fuse_mode(mode):
+    model = tiny_sail(mode=mode, enc_idx=-1).eval()   # enc mode always reads encoder[-1] (_get_enc_last)
+    model(torch.randn(1, 3, 64, 64))
+    with pytest.raises(NotImplementedError):
+        model(torch.randn(1, 3, 64, 64), return_seg=True)
+
+
 # --- Task 2: head-based --fix_extractor and --frozen_eval (util/freeze.py) ---
 
 
@@ -114,11 +135,12 @@ def test_frozen_eval_fixes_bn_and_dropout(name):
 
 
 def logits(model, x):
-    if isinstance(model, models_vit.VisionTransformer):
-        # RETFound's forward_features + head: the timm forward() around them differs across timm versions
-        # (timm >= 1.0 passes is_causal and rejects global_pool=True); every frozen module runs in forward_features.
-        return model.head(model.forward_features(x).flatten(1))
-    y = model(x)
+    try:
+        y = model(x)
+    except TypeError as e:   # local timm >= 1.0 breaks models_vit RETFound's forward(); cluster timm 0.9 is fine
+        if 'is_causal' not in str(e):
+            raise
+        return model.head(model.forward_features(x).flatten(1))   # every frozen module runs in forward_features
     return getattr(y, 'logits', y)
 
 

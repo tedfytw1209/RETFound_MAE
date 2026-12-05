@@ -28,7 +28,8 @@ def freeze_backbone(model):
 
 def set_frozen_eval(model):
     """Eval mode for every sub-module whose parameters are all frozen: BatchNorm statistics, dropout and drop-path
-    inside the frozen backbone stop changing. Call after model.train()."""
+    inside the frozen backbone stop changing. Call after model.train(). Parameter-free modules with buffers (e.g.
+    BatchNorm(affine=False)) are only frozen through a frozen ancestor."""
     for m in model.modules():
         params = list(m.parameters())
         if m is not model and params and not any(p.requires_grad for p in params):

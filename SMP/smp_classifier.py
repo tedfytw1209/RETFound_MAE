@@ -221,37 +221,41 @@ class SMPClassifier(nn.Module):
                 dec = dec[:, 1:, :, :]  # Ignore background class
         return dec
     
-    def _get_enc_and_dec(self, x, enc_idx: int = -1, dec_idx: int = -1) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Efficiently compute both encoder and decoder features with single encoder pass."""
+    def _get_enc_and_dec(self, x, enc_idx: int = -1, dec_idx: int = -1, return_seg: bool = False):
+        """Encoder and decoder features from one encoder pass.
+
+        With return_seg also returns seg: the full seg_classes-channel output of seg_model.segmentation_head (which
+        ends in the Stage-I activation) on the last decoder output, before mask_softmax / ignore_background.
+        """
         enc_feats = self.seg_model.encoder(x)
-        '''
-        if enc_idx != -1:
-            enc_list = [enc_feats[i] for i in range(enc_idx,0)]
-            first_enc_shape = enc_list[0].shape[2:]
-            for i in range(len(enc_list)):
-                print(i,'enc shape:', enc_list[i].shape)
-                if enc_list[i].shape[2:] != first_enc_shape:
-                    enc_list[i] = F.interpolate(enc_list[i], size=first_enc_shape, mode='bilinear', align_corners=False)
-            final_enc = torch.cat(enc_list, dim=1)
-            print('final enc shape after concat:', final_enc.shape)
-        else:
-            final_enc = enc_feats[enc_idx]
-        '''
         final_enc = enc_feats[enc_idx]
         dec = self.seg_model.decoder(enc_feats)
         final_dec = dec[dec_idx] if isinstance(dec, (list, tuple)) else dec
+        last_dec = dec[-1] if isinstance(dec, (list, tuple)) else dec
+        seg = None
         if self.use_mask:
+            mask_in = final_dec
             final_dec = self.seg_model.segmentation_head(final_dec)
+            if mask_in is last_dec:  # always for smp Unet (tensor decoder output): reuse, no second head pass
+                seg = final_dec
             if self.mask_softmax:
                 final_dec = F.softmax(final_dec, dim=1) # (B, C, H, W)
             if self.ignore_background:
                 final_dec = final_dec[:, 1:, :, :]  # Ignore background class
-        return final_enc, final_dec
+        if not return_seg:
+            return final_enc, final_dec
+        if seg is None:
+            seg = self.seg_model.segmentation_head(last_dec)
+        return final_enc, final_dec, seg
 
-    def forward(self, x: torch.Tensor, mode_dict=False) -> Dict[str, Dict[str, torch.Tensor]]:
+    def forward(self, x: torch.Tensor, mode_dict=False, return_seg=False):
+        """Class logits (or {mode: {...}} with mode_dict). With return_seg (fuse mode only) returns
+        (that same output, seg), seg being the Stage-I seg-head output (B, seg_classes, H, W) from the same pass."""
         out: Dict[str, Dict[str, torch.Tensor]] = {}
 
         if self.mode == "enc":
+            if return_seg:
+                raise NotImplementedError('return_seg needs --SMPMode fuse')
             f = self._get_enc_last(x)
             logits, logits_map, cam = self.head(f)
             if mode_dict:
@@ -260,6 +264,8 @@ class SMPClassifier(nn.Module):
             else:
                 return logits
         elif self.mode == "dec":
+            if return_seg:
+                raise NotImplementedError('return_seg needs --SMPMode fuse')
             f = self._get_dec_last(x)
             logits, logits_map, cam = self.head(f)
             if mode_dict:
@@ -270,7 +276,10 @@ class SMPClassifier(nn.Module):
         else:
             # --- fuse ---
             # Use GeneralFusionHead to combine encoder & decoder features.
-            f_enc, f_dec = self._get_enc_and_dec(x, self.enc_idx, self.dec_idx)
+            if return_seg:
+                f_enc, f_dec, seg = self._get_enc_and_dec(x, self.enc_idx, self.dec_idx, return_seg=True)
+            else:
+                f_enc, f_dec = self._get_enc_and_dec(x, self.enc_idx, self.dec_idx)
 
             logits = self.head(
                 enc_feats=f_enc,
@@ -280,6 +289,7 @@ class SMPClassifier(nn.Module):
 
             if mode_dict:
                 out["fuse"] = {"logits": logits}
-                return out
+                result = out
             else:
-                return logits
+                result = logits
+            return (result, seg) if return_seg else result
