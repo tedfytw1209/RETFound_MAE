@@ -1,0 +1,3 @@
+module load conda
+conda activate octxai
+python NCex_E5_eval.py --batch_size 8 --disease_class 1 --modality OCT --mode merge --nb_classes 2 --num_workers 8 --results_root /orange/ruogu.fang/tienyuchang/RETfound_XAI_results --run_id R

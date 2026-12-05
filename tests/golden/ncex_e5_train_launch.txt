@@ -1,0 +1,5 @@
+sbatch NCex_E5_train.sh R SAIL --job-name=NCex_E5_train_SAIL
+sbatch NCex_E5_train.sh R ResNet-50 --job-name=NCex_E5_train_ResNet-50
+sbatch NCex_E5_train.sh R RETFound --job-name=NCex_E5_train_RETFound
+sbatch NCex_E5_train.sh R EffNet-B4 --job-name=NCex_E5_train_EffNet-B4
+sbatch NCex_E5_train.sh R ViT-B16 --job-name=NCex_E5_train_ViT-B16

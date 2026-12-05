@@ -1,0 +1,3 @@
+module load conda
+conda activate octxai
+python NCex_E4_sanity.py --batch_size 8 --mode merge --n_per_class 50 --nb_classes 2 --num_workers 8 --results_root /orange/ruogu.fang/tienyuchang/RETfound_XAI_results --run_id R
