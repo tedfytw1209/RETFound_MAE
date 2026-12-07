@@ -76,6 +76,10 @@ e6_variant_ok() {
 e6_ckpt_root() { echo "${RESULTS_ROOT}/NCex/E6/$1/checkpoints"; }                       # <RUN_ID>
 e6_task()      { echo "NCex_E6-$1-$2-$3"; }                                             # <MODEL> <VARIANT> <DATASET>
 e6_ckpt_dir()  { echo "$(e6_ckpt_root "$1")/$(e6_task "$2" "$3" "$4")${RUN_SUFFIX}"; }  # <RUN_ID> <MODEL> <VARIANT> <DATASET>; RUN_SUFFIX: multiseed_env.sh
+e6_epochs()    { if [ "$1" = "SAIL" ]; then echo "${SAIL_EPOCHS}"; else echo "${BASE_EPOCHS}"; fi; }   # <MODEL>
+# the outputs the done-tests look for: the metrics part CSV and the xai marker NCex_E6_eval.sh touches (RUN_SUFFIX too)
+e6_part_csv()   { echo "${RESULTS_ROOT}/NCex/E6/$1/parts/$(e6_task "$2" "$3" "$4")${RUN_SUFFIX}-$5.csv"; }  # <RUN_ID> <MODEL> <VARIANT> <DATASET> <SPLIT>
+e6_xai_marker() { echo "${RESULTS_ROOT}/NCex/E6/$1/xai/done/$2_$3_$4${RUN_SUFFIX}_$5"; }                    # <RUN_ID> <MODEL> <VARIANT> <DATASET> <XAI>
 # e6_xai_task <RUN_ID> <MODEL> <VARIANT> <DATASET> <XAI>: the --task override of the E6 XAI eval. main_XAI_evaluation.py
 # keeps only the first two '-' fields of --task (study, data type) and rebuilds the rest from the model flags, then
 # appends the seed: so field 1 = the E6 run (model, variant, dataset) and field 2 = RUN_ID, each with '-' -> '_'.

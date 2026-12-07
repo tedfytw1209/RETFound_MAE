@@ -785,26 +785,26 @@ def submit_all(*args, stubs='', **env):
 
 def test_submit_all_default_e6_grid_and_dependencies():
     dry = submit_all('default', EXPS='E6', LAMBDAS='0.1 1')
-    trains = [l for l in dry if 'NCex_E6_train.sh' in l]
-    assert len(trains) == 1 + 2 + 4
-    m = [l for l in dry if 'NCex_E6_eval.sh R metrics SAIL segloss1 ' in l]
-    assert len(m) == 2 and all('--dependency=afterok:dry_NCex_E6_train_SAIL_segloss1_orig_R ' in l for l in m)
-    assert any('metrics SAIL full val' in l and '--dependency' not in l for l in dry)
-    xai = [l for l in dry if 'NCex_E6_eval.sh R xai ' in l]
-    assert len(xai) == 7 and all('--time=72:00:00' in l and '--dependency=afterok:dry_NCex_E6_train_' in l for l in xai)
+    runs = [l for l in dry if ' NCex_E6_run.sh R ' in l]
+    assert len(runs) == 1 + 5 + (1 + 2 + 4) and not any('--dependency' in l for l in runs)   # one job per variant
+    assert any(l.startswith('--job-name=NCex_E6_run_SAIL_segloss1_orig_R ')
+               and l.endswith('NCex_E6_run.sh R SAIL segloss1 DME_binary_all_split val,test hirescam') for l in runs)
+    assert any('--time=02:00:00' in l and l.endswith('R SAIL full DME_binary_all_split val,test') for l in runs)
+    assert not any('NCex_E6_train.sh' in l or ' metrics ' in l or ' xai ' in l for l in dry)
     merge = [l for l in dry if 'NCex_E6_eval.sh R merge' in l]
-    assert len(merge) == 1 and merge[0].count('dry_NCex_E6_metrics_') == 2 * (1 + 5 + 7)
+    assert len(merge) == 1 and merge[0].count('dry_NCex_E6_run_') == 1 + 5 + 7
     sel = [l for l in dry if 'NCex_E6_eval.sh R select' in l]
     assert sel and '--dependency=afterok:dry_NCex_E6_merge_R ' in sel[0] and '--time=02:00:00' in sel[0]
 
 
 def test_submit_all_seeds_mode_uses_the_lambda_and_exports_the_seed():
     dry = submit_all('seeds', EXPS='E6', SEEDS='1952 5235', E6_LAMBDA='0.3')
-    trains = [l for l in dry if 'NCex_E6_train.sh' in l]
-    assert len(trains) == 2 * (1 + 1 + 4)
+    runs = [l for l in dry if ' NCex_E6_run.sh R ' in l]
+    assert len(runs) == 2 * (1 + 5 + 1 + 1 + 4)
     assert all('--export=ALL,SEED=1952,SEED_MODE=split ' in l or '--export=ALL,SEED=5235,SEED_MODE=split ' in l
-               for l in trains)
-    assert sum('segloss0.3' in l for l in trains) == 2 and not any('segloss1 ' in l for l in trains)
+               for l in runs)
+    assert all(' test' in l and 'val' not in l for l in runs)
+    assert sum('segloss0.3' in l for l in runs) == 2 and not any('segloss1 ' in l for l in runs)
     assert any('NCex_E6_eval.sh R aggregate' in l and '--dependency=afterok:dry_NCex_E6_merge_seeds_R ' in l for l in dry)
 
 
@@ -827,7 +827,7 @@ def test_submit_all_seeds_merge_is_its_own_job_after_a_queued_default_merge():
     dry = submit_all('seeds', SEEDS='1952', E6_LAMBDA='0.3', stubs=queue)
     merge = [l for l in dry if 'NCex_E6_eval.sh R merge' in l]
     assert len(merge) == 1 and merge[0].startswith('--job-name=NCex_E6_merge_seeds_R ')
-    assert ':777 ' in merge[0] and 'dry_NCex_E6_metrics_SAIL_segloss0.3_test_s1952_R' in merge[0]
+    assert ':777 ' in merge[0] and 'dry_NCex_E6_run_SAIL_segloss0.3_s1952_R' in merge[0]
     agg = [l for l in dry if 'NCex_E6_eval.sh R aggregate' in l]
     assert len(agg) == 1 and '--dependency=afterok:dry_NCex_E6_merge_seeds_R ' in agg[0]
 
@@ -860,7 +860,8 @@ def _submit_all_run(stubs='', **env):
 
 
 def test_submit_all_max_slurm_stops_at_the_limit_and_counts_the_rest():
-    # 3 jobs of ours already queued: 7 more fit under MAX_SLURM=10, the rest is left for a rerun
+    # 3 jobs of ours already queued: 7 more fit under MAX_SLURM=10 (of 6 metrics-only + 3 trained variants + merge +
+    # select), the rest is left for a rerun
     queue = 'squeue(){ case "$*" in *"-o %i") printf "1\n2\n3\n" ;; esac; }; export -f squeue; '
     out = _submit_all_run(queue, MAX_SLURM='10')
     sub = [l for l in out.stderr.splitlines() if l.startswith('[dry] sbatch')]
@@ -870,9 +871,36 @@ def test_submit_all_max_slurm_stops_at_the_limit_and_counts_the_rest():
 
 
 def test_submit_all_notes_a_resubmission_after_a_failed_attempt():
-    acct = ('sacct(){ echo "NCex_E6_train_SAIL_frozen_orig_R|FAILED|12|"; '
-            'echo "NCex_E6_metrics_SAIL_full_val_orig_R|COMPLETED|13|"; }; export -f sacct; ')
+    acct = ('sacct(){ echo "NCex_E6_run_SAIL_frozen_orig_R|FAILED|12|"; '
+            'echo "NCex_E6_run_SAIL_full_orig_R|COMPLETED|13|"; }; export -f sacct; ')
     out = _submit_all_run(acct)
-    assert '[resume] NCex_E6_train_SAIL_frozen_orig_R: last attempt FAILED -> resubmitted' in out.stderr
-    assert '[resume] NCex_E6_metrics_SAIL_full_val_orig_R: an earlier job COMPLETED but its output is missing' in out.stderr
+    assert '[resume] NCex_E6_run_SAIL_frozen_orig_R: last attempt FAILED -> resubmitted' in out.stderr
+    assert '[resume] NCex_E6_run_SAIL_full_orig_R: an earlier job COMPLETED but its output is missing' in out.stderr
     assert '(2 of them rerun' in out.stdout
+
+
+# --- NCex_E6_run.sh: one job per variant ----------------------------------------------------------------------------
+def test_e6_run_trains_then_scores_then_xai_in_one_job():
+    out = ncex_run('NCex_E6_run.sh', 'R', 'SAIL', 'segloss1', 'DME_binary_all_split', 'val,test', 'hirescam',
+                   RESULTS_ROOT_OVERRIDE='/nonexistent')
+    assert out.returncode == 0, out.stderr
+    steps = [l for l in out.stdout.splitlines() if l.startswith('== ')]
+    assert steps == ['== train SAIL segloss1', '== metrics SAIL segloss1 val', '== metrics SAIL segloss1 test',
+                     '== xai SAIL segloss1 hirescam']
+    cmds = [l for l in out.stdout.splitlines() if l.startswith('CMD ')]
+    assert any('main_finetune_smp.py' in l and '--seg_distill_weight 1' in l for l in cmds)
+    assert sum('NCex_E6_eval.py --mode run' in l for l in cmds) == 2
+    assert any('main_XAI_evaluation.py' in l for l in cmds)
+
+
+def test_e6_run_full_is_metrics_only_and_rejects_bad_calls():
+    out = ncex_run('NCex_E6_run.sh', 'R', 'ResNet-50', 'full', 'DME_binary_all_split', 'test',
+                   RESULTS_ROOT_OVERRIDE='/nonexistent')
+    assert out.returncode == 0, out.stderr
+    assert [l for l in out.stdout.splitlines() if l.startswith('== ')] == ['== metrics ResNet-50 full test']
+    for argv, msg in [(('R', 'SAIL', 'full', 'DME_binary_all_split', 'test', 'hirescam'), 'no xai'),
+                      (('R', 'SAIL', 'frozen', 'DME_binary_all_split', 'train'), 'Bad split'),
+                      (('R', 'SAIL', 'frozen', 'DME_binary_all_split', 'test', 'HiResCAM'), 'Unknown XAI'),
+                      (('R', 'SAIL', 'frozen', 'DME_binary_all_split'), 'usage')]:
+        bad = ncex_run('NCex_E6_run.sh', *argv)
+        assert bad.returncode != 0 and msg in bad.stderr and 'CMD ' not in bad.stdout

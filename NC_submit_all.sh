@@ -11,12 +11,14 @@
 #              E4  RUN_ID=$E4_RUN_ID bash NCex_E4_sanity.sh            (skipped if sanity.csv exists or an NCex_E4_* job
 #                                                                      is queued)
 #              E5  per "$E5_RUN_IDS" (id:region): make_data -> train x5 -> eval x5 -> merge
-#              E6  train: SAIL frozen + SAIL segloss<λ> for λ in $LAMBDAS + <baseline> frozen x4
-#                  metrics on val AND test: stage1, every model's full, every trained variant
-#                  xai (test): every trained variant x $XAI_METHODS
-#                  merge (afterok all metrics) -> select (λ* -> selected_lambda.txt)
+#              E6  one NCex_E6_run.sh job per variant (one MAX_SLURM slot each):
+#                    stage1, every model's full: metrics on val AND test (no training)
+#                    SAIL frozen, SAIL segloss<λ> for λ in $LAMBDAS, <baseline> frozen x4: train -> metrics on val AND
+#                    test -> xai (test) x $XAI_METHODS, in one job
+#                  merge (afterok every run job) -> select (λ* -> selected_lambda.txt)
 #   seeds    E6 only (EXPS is ignored), per SEED in $SEEDS (SEED_MODE as multiseed_env.sh, default split):
-#              train SAIL frozen + SAIL segloss<λ*> + <baseline> frozen x4; metrics (test) incl. stage1 and full; xai
+#              one job per variant as default: SAIL frozen + SAIL segloss<λ*> + <baseline> frozen x4 (train ->
+#              metrics (test) -> xai), stage1 and full (metrics, test)
 #            then merge -> aggregate (anatomy_multiseed.csv). λ* = $E6_LAMBDA, else <E6 dir>/selected_lambda.txt
 #
 # env: EXPS="E4 E5 E6"  E4_RUN_ID=E4_v1  E5_RUN_IDS="E5_v3:retina E5_v3_bg:background"  E6_RUN_ID=E6_v1
@@ -34,7 +36,7 @@
 # Every argument (ids, dataset, λ, seeds, XAI methods, SEED_MODE) is checked here, before anything is submitted.
 #
 # Jobs and skipping (nc_submit in NCex_sbatch_common.sh):
-#   job names  NCex_E6_<stage>_<model>_<variant>[_<split>|_<xai>]_<tag>_<E6_RUN_ID> with <tag> = RUN_SUFFIX without
+#   job names  NCex_E6_run_<model>_<variant>_<tag>_<E6_RUN_ID> with <tag> = RUN_SUFFIX without
 #              its '-' (s1952 | seed1952) or orig (SEED unset, or SEED=42 in split mode); NCex_E6_merge_<E6_RUN_ID> ->
 #              NCex_E6_select_<E6_RUN_ID> (default), NCex_E6_merge_seeds_<E6_RUN_ID> -> NCex_E6_aggregate_<E6_RUN_ID>
 #              (seeds; it also waits for a queued default merge / select, so the two merges never write anatomy.csv
@@ -44,15 +46,17 @@
 #              it is scancel'ed (DRY_RUN: [dry] scancel <ids>) and submitted again.
 #   stale jobs a PENDING job of that name whose upstream job was (re)submitted by this call still waits on the old
 #              upstream copy: it is scancel'ed the same way and submitted again. Nothing else (no running job) is cancelled.
-#   done-tests train: train_done <ckpt dir><RUN_SUFFIX> <epochs>; metrics: the part CSV exists; merge: the merged CSV
-#              is newer than every part; select / aggregate: their output is newer than anatomy.csv; xai: the marker
+#   done-tests E6 run job: every output of the variant exists (train_done <ckpt dir><RUN_SUFFIX> <epochs>, the part
+#              CSV of every split, every xai marker; the job itself skips the steps already done); merge: the merged CSV
+#              is newer than every part; select / aggregate: their output is newer than anatomy.csv. xai marker =
 #              <E6 dir>/xai/done/<model>_<variant>_<dataset><RUN_SUFFIX>_<xai> that NCex_E6_eval.sh touches when the
 #              XAI eval exits 0 (the results go to wandb). A job whose upstream job is submitted or queued always
 #              runs (its old output would be stale).
 #   seed jobs  sbatch --export=ALL,SEED=<k>,SEED_MODE=$SEED_MODE; RUN_SUFFIX for the done-tests comes from a fresh
 #              SEED=<k> source ./multiseed_env.sh per seed. Original-seed jobs run with SEED unset.
-#   wall time  xai --time=72:00:00; merge / select / aggregate --time=02:00:00 (CLI options override #SBATCH)
-#   Metrics / xai of a trained variant depend on its train job; metrics of full / stage1 have no dependency.
+#   wall time  E6 run job 120 h (#SBATCH: train + metrics + xai); stage1 / full run jobs, merge / select / aggregate
+#              --time=02:00:00 (CLI options override #SBATCH)
+#   The E6 run jobs have no dependency; merge waits for all of them (also for their xai: it is in the same job).
 #
 # Results (RESULTS_ROOT from NCex_sbatch_common.sh):
 #   E4  ${RESULTS_ROOT}/NCex/E4/<E4_RUN_ID>/sanity.csv, sanity_summary.csv
@@ -201,7 +205,7 @@ left
     echo "${jid}"
 }
 q() { printf %q "$1"; }
-epochs() { if [ "$1" = "SAIL" ]; then echo "${SAIL_EPOCHS}"; else echo "${BASE_EPOCHS}"; fi; }
+epochs() { e6_epochs "$1"; }
 
 # ── E4 ──
 submit_e4() {
@@ -250,38 +254,30 @@ submit_e5() {
 
 # ── E6 ──
 METRIC_JIDS=""
-# e6_seed_jobs <segloss variants...>: train / metrics / xai of the current seed (SEED, RUN_SUFFIX set by the caller)
+# e6_seed_jobs <segloss variants...>: one NCex_E6_run.sh job per variant of the current seed (SEED, RUN_SUFFIX set by
+# the caller): stage1 / full = metrics only (--time=02:00:00); trained variants = train -> metrics -> xai in one job
 e6_seed_jobs() {
-    local tag=${RUN_SUFFIX#-} export_args=() splits=(val test) spec m v split jid train_jid x
+    local tag=${RUN_SUFFIX#-} export_args=() splits=(val test) spec m v split x jid done_test xais time_arg
     tag=${tag:-orig}   # s1952 | seed1952 | orig (RUN_SUFFIX of this seed, set by the caller's seed_env)
     if [ -n "${SEED}" ]; then export_args=(--export=ALL,SEED=${SEED},SEED_MODE=${SEED_MODE}); splits=(test); fi
-    # reference / Stage-I metrics: no dependency
-    for spec in SAIL:stage1 $(printf '%s:full ' "${NCEX_MODELS[@]}"); do
+    for spec in SAIL:stage1 $(printf '%s:full ' "${NCEX_MODELS[@]}") \
+        SAIL:frozen $(printf 'SAIL:%s ' "$@") $(printf '%s:frozen ' "${NCEX_BASELINES[@]}"); do
         m=${spec%%:*}; v=${spec#*:}
+        done_test="true"
         for split in "${splits[@]}"; do
-            jid=$(submit "NCex_E6_metrics_${m}_${v}_${split}_${tag}_${E6_RUN_ID}" \
-                "[ -f $(q "${E6_DIR}/parts/$(e6_task "$m" "$v" "${DATASET}")${RUN_SUFFIX}-${split}.csv") ]" "" \
-                "${export_args[@]}" NCex_E6_eval.sh "${E6_RUN_ID}" metrics "$m" "$v" "${split}" "${DATASET}") || exit 1
-            METRIC_JIDS="${METRIC_JIDS} ${jid}"
+            done_test="${done_test} && [ -f $(q "$(e6_part_csv "${E6_RUN_ID}" "$m" "$v" "${DATASET}" "${split}")") ]"
         done
-    done
-    # trained variants: train -> metrics, xai
-    for spec in SAIL:frozen $(printf 'SAIL:%s ' "$@") $(printf '%s:frozen ' "${NCEX_BASELINES[@]}"); do
-        m=${spec%%:*}; v=${spec#*:}
-        train_jid=$(submit "NCex_E6_train_${m}_${v}_${tag}_${E6_RUN_ID}" \
-            "train_done $(q "$(e6_ckpt_dir "${E6_RUN_ID}" "$m" "$v" "${DATASET}")") $(epochs "$m")" "" \
-            "${export_args[@]}" NCex_E6_train.sh "${E6_RUN_ID}" "$m" "$v" "${DATASET}") || exit 1
-        for split in "${splits[@]}"; do
-            jid=$(submit "NCex_E6_metrics_${m}_${v}_${split}_${tag}_${E6_RUN_ID}" \
-                "[ -f $(q "${E6_DIR}/parts/$(e6_task "$m" "$v" "${DATASET}")${RUN_SUFFIX}-${split}.csv") ]" "${train_jid}" \
-                "${export_args[@]}" NCex_E6_eval.sh "${E6_RUN_ID}" metrics "$m" "$v" "${split}" "${DATASET}") || exit 1
-            METRIC_JIDS="${METRIC_JIDS} ${jid}"
-        done
-        for x in ${XAI_METHODS}; do
-            submit "NCex_E6_xai_${m}_${v}_${x}_${tag}_${E6_RUN_ID}" \
-                "[ -f $(q "${E6_DIR}/xai/done/${m}_${v}_${DATASET}${RUN_SUFFIX}_${x}") ]" "${train_jid}" --time=72:00:00 \
-                "${export_args[@]}" NCex_E6_eval.sh "${E6_RUN_ID}" xai "$m" "$v" "$x" "${DATASET}" >/dev/null || exit 1
-        done
+        case "$v" in
+            stage1|full) xais=(); time_arg=(--time=02:00:00) ;;
+            *)  xais=(${XAI_METHODS}); time_arg=()
+                done_test="${done_test} && train_done $(q "$(e6_ckpt_dir "${E6_RUN_ID}" "$m" "$v" "${DATASET}")") $(e6_epochs "$m")"
+                for x in "${xais[@]}"; do
+                    done_test="${done_test} && [ -f $(q "$(e6_xai_marker "${E6_RUN_ID}" "$m" "$v" "${DATASET}" "$x")") ]"
+                done ;;
+        esac
+        jid=$(submit "NCex_E6_run_${m}_${v}_${tag}_${E6_RUN_ID}" "${done_test}" "" "${time_arg[@]}" "${export_args[@]}" \
+            NCex_E6_run.sh "${E6_RUN_ID}" "$m" "$v" "${DATASET}" "$(IFS=,; echo "${splits[*]}")" "${xais[@]}") || exit 1
+        METRIC_JIDS="${METRIC_JIDS} ${jid}"
     done
 }
 # e6_merge <job-name> [extra upstream ids]: merge (afterok every metrics job) -> prints the merge id
