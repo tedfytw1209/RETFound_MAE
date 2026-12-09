@@ -255,11 +255,11 @@ def test_ref_ckpt_original_run_is_the_E4_paper_checkpoint():
 
 
 def _multiseed_run_all_names():
-    """smp_run / base_run / their settings / BASELINES, cut out of multiseed_run_all.sh (not run: it submits jobs)."""
+    """smp_run (+ smp_run_v) / base_run / their settings / BASELINES, cut out of multiseed_run_all.sh (not run: it submits jobs)."""
     with open(os.path.join(REPO, 'multiseed_run_all.sh'), encoding='utf-8') as f:
         text = f.read()
     keep = [l for l in text.splitlines()
-            if re.match(r'(data_type|MODEL_DIR|SEG_CKPT|SMP_[A-Z_]+)=|(base_run|smp_run)\(\)', l)]
+            if re.match(r'(data_type|MODEL_DIR|SEG_CKPT|SMP_[A-Z_]+)=|(base_run|smp_run|smp_run_v)\(\)', l)]
     baselines = re.search(r'^BASELINES=\((.*?)\)$', text, re.S | re.M).group(1)
     return '\n'.join(keep), re.findall(r'"([^"]+)"', baselines)
 

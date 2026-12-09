@@ -311,6 +311,118 @@ def test_run_all_rejects_unknown_only():
     assert res.returncode != 0 and 'CMD ' not in res.stdout
 
 
+# sail-res: the SMP_ARGS configuration with enc_idx / dec_idx / size_match replaced per variant
+RES = {'r1-16': ('-2', '-1', 'pool16'), 'r1-8': ('-2', '-1', 'pool8'),
+       'r2-16': ('-1', '-1', 'decoder_to_encoder'), 'r2-8': ('-1', '-1', 'pool8')}
+
+
+def res_args(tag, alpha_type=True):
+    enc, dec, size = RES[tag]
+    a = list(SMP_ARGS)
+    a[3], a[6], a[7] = size, enc, dec
+    return a if alpha_type else a[:9] + a[10:]  # the public SMP scripts take no alpha-type argument
+
+
+def run_res(*args, **extra):
+    return subprocess.run(['bash', '-c', ENV_STUBS + 'bash "$@"', 'res', 'multiseed_sail_resolution.sh', *args],
+                          cwd=REPO, env=_env(**extra), capture_output=True, text=True)
+
+
+def _out_dir(cmd):
+    tokens = cmd.split()
+    return f'{tokens[tokens.index("--output_dir") + 1]}/{tokens[tokens.index("--task") + 1].rstrip("/")}'
+
+
+@pytest.mark.parametrize('seed,tag,pub_tag,job_seed', [('42', 'orig', 'orig', ''), ('1952', 'split-1952', 'train-1952', '1952')])
+def test_sail_res_train_submits_every_variant_on_uf_octdl_and_celldata(seed, tag, pub_tag, job_seed):
+    res = run_res('train', seed)
+    cmds, names = _cmds(res), _names(res)
+    # 4 variants x (4 UF + 3 OCTDL + 1 CellData studies)
+    assert res.returncode == 0 and len(cmds) == len(set(names)) == 4 * 8
+    assert all(c.startswith(f'sbatch [SEED={job_seed} MODE=split] ') for c in cmds)  # the original run: SEED unset
+    for v in RES:
+        uf = [c for c, n in zip(cmds, names) if n.startswith(f'ms-{tag}-tr-res-{v}-') and n.endswith('_split')]
+        assert len(uf) == 4 and all(c.endswith(f' {SEG_CKPT} 5e-4 2 1e-4 default OCT 0 ' + ' '.join(res_args(v))) for c in uf)
+        for pub, studies in (('OCTDL', ('DME_all', 'AMD_all', 'ERM_all')), ('Celldata', ('DME_all',))):
+            for st in studies:
+                [c] = [c for c, n in zip(cmds, names) if n == f'ms-{pub_tag}-tr-res-{v}-{pub}-{st}']
+                assert f'finetune_retfound_{pub}_smp.sh {st} SMP {SEG_CKPT} 1e-4 2 1e-4 default OCT 0 ' in c
+                assert c.endswith(' '.join(res_args(v, alpha_type=False)))
+    assert len(_cmds(run_all('1952', 'train'))) == 33  # never part of ONLY=all
+
+
+def test_sail_res_original_run_trains_without_seed_flags():
+    [uf] = dry_run('finetune_retfound_UFbenchmark_irb2024v5_smp_full.sh', 'DME_binary_all_split', 'SMP', SEG_CKPT,
+                   '5e-4', '2', '1e-4', 'default', 'OCT', '0', *res_args('r1-8'))
+    assert '/split/tune8-eval2/' in uf and '--split_seed' not in uf and '--smp_size_match pool8 ' in uf
+    [pub] = dry_run('finetune_retfound_OCTDL_smp.sh', 'DME_all', 'SMP', SEG_CKPT, '1e-4', '2', '1e-4', 'default', 'OCT',
+                    '0', *res_args('r2-8', alpha_type=False))
+    assert '--seed' not in pub and '--enc_idx -1 --dec_idx -1' in pub
+
+
+XAI4 = ['gradcamv2', 'hirescam', 'gradcam++', 'rise']
+
+
+def _dry_jobs(res):
+    """DRY_RUN=1 job lines of submit(): '<env> sbatch --job-name=<name> <script> ...'"""
+    return [l for l in res.stdout.splitlines() if ' sbatch --job-name=ms-' in l]
+
+
+def test_sail_res_eval_is_one_slurm_job_per_xai_method_on_the_trained_checkpoints():
+    res = run_res('eval', '1952', CHECK_CKPT='0', RES_VARIANTS='r2-8:-1:-1:pool8',
+                  DATASETS='DME_binary_all_split', RES_OCTDL_STUDIES='DME_all', RES_CELLDATA_STUDIES=' ')
+    cmds, names = _cmds(res), _names(res)
+    assert names == [f'ms-split-1952-ev-res-r2-8-DME_binary_all_split-{x}' for x in XAI4] + \
+        [f'ms-train-1952-ev-res-r2-8-OCTDL-DME_all-{x}' for x in XAI4]
+    uf, octdl = cmds[:4], cmds[4:]
+    [train] = dry_run('finetune_retfound_UFbenchmark_irb2024v5_smp_full.sh', 'DME_binary_all_split', 'SMP', SEG_CKPT,
+                      '5e-4', '2', '1e-4', 'default', 'OCT', '0', *res_args('r2-8'), seed=1952)
+    ckpt = f'{_out_dir(train)}{seed_suffix(1952, 0, 0)}/checkpoint-best.pth'  # main_finetune_smp.py adds -s1952
+    for c, x in zip(uf, XAI4):
+        assert c.startswith('sbatch [SEED=1952 MODE=split] finetune_retfound_UFbenchmark_v5_eval_smp_full.sh DME_binary_all_split SMP ')
+        assert c.endswith(f' {ckpt} 2 512 {x} 1024 /orange/ruogu.fang/tienyuchang/IRB2024_OCT_thickness/Data/ fuse weighted_sum '
+                          '0.5 pool8 9 pre -1 -1 head -1 conv --seg_mask --smp_learnable_alpha')
+    [ptrain] = dry_run('finetune_retfound_OCTDL_smp.sh', 'DME_all', 'SMP', SEG_CKPT, '1e-4', '2', '1e-4', 'default',
+                       'OCT', '0', *res_args('r2-8', alpha_type=False), seed=1952)
+    pckpt = f'{_out_dir(ptrain)}{seed_suffix(42, 1952, 0)}/checkpoint-best.pth'  # main_finetune_smp.py adds -seed1952
+    for c, x in zip(octdl, XAI4):
+        assert c.startswith('sbatch [SEED=1952 MODE=train] finetune_retfound_OCTDL_eval.sh DME_all SMP ')
+        assert f' {pckpt} 2 512 {x} 1024 ' in c and c.endswith(' head -1 conv --seg_mask --smp_learnable_alpha --smp_alpha_type scalar')
+    # the public eval jobs get XAI_ONLY=<method>, the UF ones run the method given as their argument
+    jobs = _dry_jobs(run_res('eval', '1952', CHECK_CKPT='0', DRY_RUN='1', RES_VARIANTS='r2-8:-1:-1:pool8',
+                             DATASETS='DME_binary_all_split', RES_OCTDL_STUDIES='DME_all', RES_CELLDATA_STUDIES=' '))
+    assert ['XAI_ONLY=' in j for j in jobs] == [False] * 4 + [True] * 4
+    assert all(f'XAI_ONLY={x} sbatch --job-name=ms-train-1952-ev-res-r2-8-OCTDL-DME_all-{x} ' in j for j, x in zip(jobs[4:], XAI4))
+
+
+@pytest.mark.parametrize('script', ['finetune_retfound_OCTDL_eval.sh', 'finetune_retfound_Celldata_eval.sh'])
+def test_public_eval_xai_only_runs_one_method(script):
+    args = ('DME_all', 'SMP', SEG_CKPT, 'ckpt.pth', '2', '512', 'hirescam', '1024', 'masks/')
+    xai = lambda cmds: [c.split('--xai ')[1].split()[0] for c in cmds]
+    assert xai(dry_run(script, *args)) == ['hirescam', 'gradcamv2', 'gradcam++']  # unchanged without XAI_ONLY
+    assert xai(dry_run(script, *args, XAI_ONLY='rise')) == ['rise']
+
+
+def test_sail_res_transfer_and_lesion():
+    res = run_res('transfer', '1952', CHECK_CKPT='0')
+    xf, names = _cmds(res), _names(res)
+    # (DME -> OCTDL + CellData, AMD -> OCTDL, ERM -> OCTDL, Glaucoma -> none) x 4 variants x 4 XAI methods, one job each
+    assert len(xf) == len(set(names)) == 4 * 4 * 4 and all(c.endswith('--smp_alpha_type scalar --no_save_heatmaps') for c in xf)
+    assert sorted(n.rsplit('-', 1)[1] for n in names if '-r1-8-DME_binary_all_split-OCTDL-' in n) == sorted(XAI4)
+    assert all(f'-s1952/checkpoint-best.pth 2 512 {n.rsplit("-", 1)[1]} ' in c for c, n in zip(xf, names))
+    la = _cmds(run_res('lesion', '42', CHECK_CKPT='0'))
+    assert [c.split()[4] for c in la] == [f'OCTDL_DME-res-{v}' for v in RES]  # one --task label per variant
+    assert all('run_xai_layermap_bs_octdl_testset.sh' in c and '-seed' not in c for c in la)
+
+
+def test_sail_res_defaults_to_the_original_run_then_other_seeds_in_order():
+    assert _names(run_res('train', DATASETS='DME_binary_all_split', RES_OCTDL_STUDIES=' ', RES_CELLDATA_STUDIES=' ')) == \
+        [f'ms-orig-tr-res-{v}-DME_binary_all_split' for v in RES]
+    names = _names(run_res('train', '42 1952', DATASETS='DME_binary_all_split', RES_OCTDL_STUDIES=' ', RES_CELLDATA_STUDIES=' '))
+    assert [n.split('-tr-')[0] for n in names] == ['ms-orig'] * 4 + ['ms-split-1952'] * 4
+    assert run_res('bogus').returncode != 0
+
+
 UF1 = dict(DATASETS='DME_binary_all_split', PUBLIC_DATASETS=' ')  # one UF dataset, no public data: 6 train jobs
 TR = [f'ms-split-1952-tr-base-DME_binary_all_split-{m}' for m in
       ('RETFound_mae', 'resnet-50', 'vit-base-patch16-224', 'timm_efficientnet-b4')]

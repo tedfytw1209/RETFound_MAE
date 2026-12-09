@@ -485,6 +485,15 @@ class GeneralFusionHead(nn.Module):
         "encoder_to_decoder",  # upsample encoder to decoder spatial size
         "decoder_to_encoder",  # downsample decoder to encoder spatial size
     )
+    # also accepted: "<N>" (both -> N x N, bilinear) and "pool<N>" (both -> N x N: adaptive avg pool when shrinking,
+    # as decoder_to_encoder does, bilinear when growing), e.g. pool16 / pool8 for the fusion-resolution ablation
+
+    @staticmethod
+    def _pool_size(size_match: str) -> Optional[int]:
+        """N of a "pool<N>" size_match, else None."""
+        if size_match.startswith("pool") and size_match[4:].isdigit() and int(size_match[4:]) > 0:
+            return int(size_match[4:])
+        return None
 
     def __init__(
         self,
@@ -513,7 +522,7 @@ class GeneralFusionHead(nn.Module):
         size_match = size_match.lower()
         if merge_method not in self._MERGE_METHODS:
             raise ValueError(f"merge_method must be one of {self._MERGE_METHODS}, got {merge_method}")
-        if size_match not in self._SIZE_MATCH and not size_match.isdigit():
+        if size_match not in self._SIZE_MATCH and not size_match.isdigit() and self._pool_size(size_match) is None:
             raise ValueError(f"size_match must be in {self._SIZE_MATCH}, got {size_match}")
         resize_backend = resize_backend.lower()
         assert pooling in ("gap", "gmp")
@@ -671,7 +680,21 @@ class GeneralFusionHead(nn.Module):
             target = (int(self.size_match), int(self.size_match))
             enc_feats = self._resize(enc_feats, target, "resize")
             dec_feats = self._resize(dec_feats, target, "resize")
+        elif self._pool_size(self.size_match) is not None:
+            n = self._pool_size(self.size_match)
+            enc_feats = self._pool_or_upsample(enc_feats, (n, n))
+            dec_feats = self._pool_or_upsample(dec_feats, (n, n))
         return enc_feats, dec_feats
+
+    @staticmethod
+    def _pool_or_upsample(feat: torch.Tensor, target_spatial: Tuple[int, int]) -> torch.Tensor:
+        """Average-pool a map down to target_spatial (as decoder_to_encoder does); bilinear-upsample one that is smaller."""
+        h, w = feat.shape[-2:]
+        if (h, w) == target_spatial:
+            return feat
+        if h >= target_spatial[0] and w >= target_spatial[1]:
+            return F.adaptive_avg_pool2d(feat, output_size=target_spatial)
+        return F.interpolate(feat, size=target_spatial, mode="bilinear", align_corners=False)
 
     def _resize(self, feat: torch.Tensor, target_spatial: Tuple[int, int], mode: str) -> torch.Tensor:
         if feat.shape[-2:] == target_spatial:

@@ -19,6 +19,16 @@
 #      CHECK_CKPT=0            eval: submit even if the checkpoint is not there yet / the training job is still running
 #      ONLY=sail-enc           run only the sail-enc jobs (default: all; see multiseed_sail_enc_tmp.sh)
 #      SAIL_ENC_XAI="rise"     XAI methods for the sail-enc eval (KDD_rise_enceval.sh uses rise)
+#      ONLY=sail-res           run only the SAIL fusion-resolution ablation (see multiseed_sail_resolution.sh), in every
+#                              stage: UF + OCTDL + CellData training, their XAI eval, UF -> public transfer, OCTDL lesion
+#                              layer maps. Never part of ONLY=all. Seed 42 (split mode) is allowed here and means the
+#                              original run (SEED unset in the jobs; wandb is not read for it, SLURM alone decides).
+#      RES_VARIANTS="..."      ablation variants, "<tag>:<enc_idx>:<dec_idx>:<size_match>" (default: the four below)
+#      RES_XAI="..."           XAI methods of the sail-res eval and transfer, one Slurm job per method and checkpoint
+#                              (default "gradcamv2 hirescam gradcam++ rise"; gradcamv2 is the Grad-CAM that runs on SMP
+#                              models: --xai gradcam (baselines/GradCAM.py) has no SMP target layer)
+#      RES_OCTDL_STUDIES / RES_CELLDATA_STUDIES   public studies of the ablation (default as KDD_rise_eval_<PUB>.sh:
+#                              "DME_all AMD_all ERM_all" / "DME_all")
 # Resume: rerunning the same command submits only what is missing. wandb (multiseed_wandb_status.py) is read first,
 # because that is what aggregate_multiseed.py aggregates, and it also recognizes runs submitted before the ms-... job
 # names existed (the run names are deterministic; eval runs are matched by checkpoint + XAI method + data_path, so the
@@ -58,7 +68,16 @@ if [ -z "$SEED" ]; then
     exit 1
 fi
 source ./multiseed_env.sh || exit 1
-if [ -z "$RUN_SUFFIX" ]; then
+# JOB_SEED: the SEED the submitted jobs get (empty = the original run, which the public-data scripts need: they force
+# SEED_MODE=train, where multiseed_env.sh refuses SEED=42)
+JOB_SEED=$SEED
+ORIGINAL=0
+if [ -z "$RUN_SUFFIX" ] && [ "${ONLY:-all}" = "sail-res" ] && [ "$SEED_MODE" = "split" ]; then
+    echo "[multiseed_run_all] SEED=$SEED: the original run (sail-res only; wandb not read, SLURM alone decides)" >&2
+    JOB_SEED=""
+    ORIGINAL=1
+    WANDB_CHECK=0
+elif [ -z "$RUN_SUFFIX" ]; then
     echo "[multiseed_run_all] SEED=$SEED SEED_MODE=$SEED_MODE is the original run; pick another seed" >&2
     exit 1
 fi
@@ -75,8 +94,8 @@ DATASETS=${DATASETS:-"DME_binary_all_split AMD_all_split Glaucoma_binary_all_spl
 PUBLIC_DATASETS=${PUBLIC_DATASETS:-"DME_all"}
 ONLY=${ONLY:-all}
 SAIL_ENC_XAI=${SAIL_ENC_XAI:-"rise"}
-if [ "$ONLY" != "all" ] && [ "$ONLY" != "sail-enc" ]; then
-    echo "unknown ONLY='$ONLY' (all|sail-enc)" >&2
+if [ "$ONLY" != "all" ] && [ "$ONLY" != "sail-enc" ] && [ "$ONLY" != "sail-res" ]; then
+    echo "unknown ONLY='$ONLY' (all|sail-enc|sail-res)" >&2
     exit 1
 fi
 case "$MAX_SLURM" in
@@ -91,6 +110,15 @@ SMP_MODE="fuse"; SMP_FUSE="weighted_sum"; SMP_ALPHA="0.5"; SMP_SIZE_MATCH="decod
 SMP_FUSION_DIM="9"; SMP_ALIGN="pre"; SMP_ENC_IDX="-2"; SMP_DEC_IDX="-1"; SMP_CLASSIFIER="conv"
 SMP_ALPHA_TYPE="scalar"; SMP_ADD1="--seg_mask"; SMP_ADD2="--smp_learnable_alpha"
 SMP_TARGET="head"; SMP_SELECT="-1"; SMP_STEP_PIXELS="1024" # XAI eval only
+
+# sail-res: SAIL fusion-resolution ablation = the SMP configuration above with only enc_idx / dec_idx / size_match changed.
+# At 512 input (resnet50) SAIL fuses at 32x32 (enc -2 = layer3, 32x32; the seg mask avg-pooled to it).
+#   r1-16 / r1-8: enc -2 / dec -1, both avg-pooled to 16x16 / 8x8 in the fusion head (pool<N>)
+#   r2-16 / r2-8: enc -1 (layer4, 16x16) / dec -1: decoder_to_encoder fuses at 16x16; pool8 pools both to 8x8
+RES_VARIANTS=${RES_VARIANTS:-"r1-16:-2:-1:pool16 r1-8:-2:-1:pool8 r2-16:-1:-1:decoder_to_encoder r2-8:-1:-1:pool8"}
+RES_OCTDL_STUDIES=${RES_OCTDL_STUDIES:-"DME_all AMD_all ERM_all"}
+RES_CELLDATA_STUDIES=${RES_CELLDATA_STUDIES:-"DME_all"}
+RES_XAI=${RES_XAI:-"gradcamv2 hirescam gradcam++ rise"}
 
 # sail-enc: SMP in enc mode, as in KDD_rise_enceval.sh (its RESUME dir carries no extra train flags, and its eval passes none)
 SAIL_ENC_MODE="enc"; SAIL_ENC_FUSE="weighted_sum"; SAIL_ENC_ALPHA="0.5"; SAIL_ENC_SIZE_MATCH="decoder_to_encoder"
@@ -116,6 +144,7 @@ OCTDL_EPOCHS=50
 # rate of the original run in run_xai_layermap_multirun_octdl_testset.sh (bs16ep50lr1e-4)
 PUB_SMP_LR="1e-4"
 PUB_SMP_EPOCHS=50
+CELLDATA_SMP_EPOCHS=5 # finetune_retfound_Celldata_smp.sh (KDD_rise_eval_Celldata.sh: bs16ep5lr1e-4)
 # UF -> public transfer targets (KDD_UF_transfer_public_*.sh): "<OCTDL|Celldata>:<study>" per UF dataset; none for Glaucoma
 xfer_targets() {
     case "$1" in
@@ -147,11 +176,17 @@ BASELINES=("RETFound_mae RETFound_mae_natureOCT 224" "resnet-50 microsoft/resnet
 TAG="$SEED_MODE-$SEED"
 PUB_TAG="train-$SEED"
 PUB_SUFFIX="-seed$SEED"
+if [ "$ORIGINAL" = "1" ]; then
+    TAG="orig"
+    PUB_TAG="orig"
+    PUB_SUFFIX=""
+fi
 
 # Run names = the training scripts' --task (the output dir name, and the wandb run name with a trailing "/"), without
 # MODEL_DIR. The seed suffix is added by main_finetune*.py (util/multiseed.py), mirrored here by RUN_SUFFIX.
 base_run() { echo "$1-$data_type-all-$2-OCT-bs32ep50lr5e-4optadamw-defaulteval-trsub0--${RUN_SUFFIX}"; } # <dataset> <finetuned model>
-smp_run() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$SMP_ENC_IDX$SMP_DEC_IDX-$SMP_ALPHA-$SMP_SIZE_MATCH-$SMP_CLASSIFIER-alpha$SMP_ALPHA_TYPE-$SMP_ADD1-$SMP_ADD2-"; } # <dataset>, no seed suffix
+smp_run_v() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$2$3-$SMP_ALPHA-$4-$SMP_CLASSIFIER-alpha$SMP_ALPHA_TYPE-$SMP_ADD1-$SMP_ADD2-"; } # <dataset> <enc_idx> <dec_idx> <size_match>, no seed suffix
+smp_run() { smp_run_v "$1" "$SMP_ENC_IDX" "$SMP_DEC_IDX" "$SMP_SIZE_MATCH"; } # <dataset>, no seed suffix
 enc_run() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SAIL_ENC_MODE-smp$SAIL_ENC_FUSE-$SAIL_ENC_ALIGN-$SAIL_ENC_FUSION_DIM-fea$SAIL_ENC_ENC_IDX$SAIL_ENC_DEC_IDX-$SAIL_ENC_ALPHA-$SAIL_ENC_SIZE_MATCH-$SAIL_ENC_CLASSIFIER-alpha$SAIL_ENC_ALPHA_TYPE-$SAIL_ENC_ADD1-$SAIL_ENC_ADD2-"; } # <dataset>, no seed suffix
 pub_run() { # <OCTDL|Celldata> <dataset> <finetuned model>
     case "$1" in
@@ -159,7 +194,13 @@ pub_run() { # <OCTDL|Celldata> <dataset> <finetuned model>
         Celldata) echo "$2-CellData-all-$3-OCT-bs16ep3lr5e-4optadamw-defaulteval--$PUB_SUFFIX" ;;
     esac
 }
-pub_smp_run() { echo "$1-OCTDL-all-$SEG_CKPT-OCT-bs16ep${PUB_SMP_EPOCHS}lr${PUB_SMP_LR}optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$SMP_ENC_IDX$SMP_DEC_IDX-$SMP_ALPHA-$SMP_SIZE_MATCH-$SMP_CLASSIFIER-$SMP_ADD1-$SMP_ADD2-$PUB_SUFFIX"; } # <OCTDL study>
+pub_smp_epochs() { case "$1" in OCTDL) echo $PUB_SMP_EPOCHS ;; Celldata) echo $CELLDATA_SMP_EPOCHS ;; esac; }
+pub_smp_run_v() { # <OCTDL|Celldata> <study> <enc_idx> <dec_idx> <size_match>: finetune_retfound_<PUB>_smp.sh run name, with the seed suffix
+    local data=OCTDL
+    [ "$1" = "Celldata" ] && data=CellData
+    echo "$2-$data-all-$SEG_CKPT-OCT-bs16ep$(pub_smp_epochs $1)lr${PUB_SMP_LR}optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$3$4-$SMP_ALPHA-$5-$SMP_CLASSIFIER-$SMP_ADD1-$SMP_ADD2-$PUB_SUFFIX"
+}
+pub_smp_run() { pub_smp_run_v OCTDL "$1" "$SMP_ENC_IDX" "$SMP_DEC_IDX" "$SMP_SIZE_MATCH"; } # <OCTDL study>
 # wandb keys of an eval job: one "<checkpoint>|<xai method>|<data_path>" per method (config.resume / .xai / .data_path of its runs)
 eval_keys() { local x; for x in $2; do printf '%s|%s|%s\n' "$1" "$x" "$3"; done; } # <checkpoint> <xai methods> <data_path>
 count_words() { echo $#; }
@@ -288,7 +329,9 @@ wb_verdict() {
 }
 
 # submit <job-name> <script> [args...]: skips what is queued/finished and stops at MAX_SLURM.
-# Optional env for one call: WB_PROJECT + WB_KEYS (wandb runs of this job), EXPECT_EVALS (XAI evaluations in its log).
+# Optional env for one call: WB_PROJECT + WB_KEYS (wandb runs of this job), EXPECT_EVALS (XAI evaluations in its log),
+# SUBMIT_MODE (the job's SEED_MODE instead of $SEED_MODE), XAI_ONLY (passed to the job: finetune_retfound_<PUB>_eval.sh
+# then runs only that XAI method).
 submit() {
     local name=$1
     shift
@@ -359,9 +402,10 @@ submit() {
         echo "$resume_msg" >&2
         RESUMED=$((RESUMED + 1))
     fi
-    echo "SEED=$SEED SEED_MODE=$SEED_MODE sbatch --job-name=$name $*"
+    local job_mode=${SUBMIT_MODE:-$SEED_MODE} xai_only=${XAI_ONLY:-}
+    echo "SEED=$JOB_SEED SEED_MODE=$job_mode ${xai_only:+XAI_ONLY=$xai_only }sbatch --job-name=$name $*"
     if [ "$DRY_RUN" != "1" ]; then
-        SEED=$SEED SEED_MODE=$SEED_MODE sbatch --job-name="$name" "$@"
+        SEED=$JOB_SEED SEED_MODE=$job_mode XAI_ONLY=$xai_only sbatch --job-name="$name" "$@"
     fi
     SUBMITTED=$((SUBMITTED + 1))
 }
@@ -585,6 +629,125 @@ lesion_stage() {
     done
 }
 
+# --- sail-res: SAIL fusion-resolution ablation (ONLY=sail-res) -------------------------------------------------------
+# The SAIL jobs above with enc_idx / dec_idx / size_match of each RES_VARIANTS entry; job names carry -res-<tag>-.
+res_pub_studies() { case "$1" in OCTDL) echo "$RES_OCTDL_STUDIES" ;; Celldata) echo "$RES_CELLDATA_STUDIES" ;; esac; }
+
+res_train_stage() {
+    local D V VTAG VENC VDEC VSIZE PUB STUDY
+    for D in $DATASETS; do
+        for V in $RES_VARIANTS; do
+            IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+            WB_PROJECT=$WB_P_SMP WB_KEYS="$(smp_run_v $D $VENC $VDEC $VSIZE)${RUN_SUFFIX}/" \
+                submit "ms-$TAG-tr-res-$VTAG-$D" finetune_retfound_UFbenchmark_irb2024v5_smp_full.sh $D SMP $SEG_CKPT 5e-4 2 1e-4 default OCT 0 \
+                $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE $SMP_FUSION_DIM $SMP_ALIGN $VENC $VDEC \
+                $SMP_CLASSIFIER $SMP_ALPHA_TYPE $SMP_ADD1 $SMP_ADD2
+        done
+    done
+    for PUB in OCTDL Celldata; do # the public SMP scripts vary only the training seed (SEED_MODE=train inside)
+        for STUDY in $(res_pub_studies $PUB); do
+            for V in $RES_VARIANTS; do
+                IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+                WB_PROJECT=$WB_P_SMP WB_KEYS="$(pub_smp_run_v $PUB $STUDY $VENC $VDEC $VSIZE)/" \
+                    submit "ms-$PUB_TAG-tr-res-$VTAG-$PUB-$STUDY" finetune_retfound_${PUB}_smp.sh $STUDY SMP $SEG_CKPT $PUB_SMP_LR 2 1e-4 default OCT 0 \
+                    $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE $SMP_FUSION_DIM $SMP_ALIGN $VENC $VDEC \
+                    $SMP_CLASSIFIER $SMP_ADD1 $SMP_ADD2
+            done
+        done
+    done
+}
+
+res_eval_stage() {
+    local D V VTAG VENC VDEC VSIZE PUB STUDY RUN CKPT X
+    for D in $DATASETS; do
+        for V in $RES_VARIANTS; do
+            IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+            RUN=$(smp_run_v $D $VENC $VDEC $VSIZE)${RUN_SUFFIX}
+            CKPT="$MODEL_DIR/$RUN/checkpoint-best.pth"
+            train_finished "ms-$TAG-tr-res-$VTAG-$D" "$MODEL_DIR/$RUN" $SMP_EPOCHS $WB_P_SMP "$RUN/" || continue
+            have_ckpt "$CKPT" || continue
+            # one Slurm job per XAI method (rise takes much longer): the eval script directly, as the sail-enc eval
+            for X in $RES_XAI; do
+                WB_PROJECT=$WB_P_EVAL WB_KEYS="$(eval_keys "$CKPT" "$X" "$(uf_csv $D)")" EXPECT_EVALS=1 \
+                    submit "ms-$TAG-ev-res-$VTAG-$D-$X" finetune_retfound_UFbenchmark_v5_eval_smp_full.sh $D SMP $SEG_CKPT \
+                    "$CKPT" 2 512 $X $SMP_STEP_PIXELS $THICKNESS_DIR $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE $SMP_FUSION_DIM $SMP_ALIGN \
+                    $VENC $VDEC $SMP_TARGET $SMP_SELECT $SMP_CLASSIFIER $SMP_ADD1 $SMP_ADD2
+            done
+        done
+    done
+    # in-domain public eval, one job per XAI method (XAI_ONLY); the job varies the training seed as its training did
+    # (SEED_MODE=train), so main_XAI_evaluation.py names it after that seed
+    for PUB in OCTDL Celldata; do
+        for STUDY in $(res_pub_studies $PUB); do
+            for V in $RES_VARIANTS; do
+                IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+                RUN=$(pub_smp_run_v $PUB $STUDY $VENC $VDEC $VSIZE)
+                CKPT="$MODEL_DIR/$RUN/checkpoint-best.pth"
+                train_finished "ms-$PUB_TAG-tr-res-$VTAG-$PUB-$STUDY" "$MODEL_DIR/$RUN" $(pub_smp_epochs $PUB) $WB_P_SMP "$RUN/" || continue
+                have_ckpt "$CKPT" || continue
+                for X in $RES_XAI; do
+                    XAI_ONLY=$X SUBMIT_MODE=train WB_PROJECT=$WB_P_EVAL WB_KEYS="$(eval_keys "$CKPT" "$X" "$(pub_csv $PUB $STUDY)")" EXPECT_EVALS=1 \
+                        submit "ms-$PUB_TAG-ev-res-$VTAG-$PUB-$STUDY-$X" finetune_retfound_${PUB}_eval.sh $STUDY SMP $SEG_CKPT "$CKPT" 2 512 \
+                        $X $SMP_STEP_PIXELS "$(pub_mask_dir $PUB)" $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE $SMP_FUSION_DIM $SMP_ALIGN \
+                        $VENC $VDEC $SMP_TARGET $SMP_SELECT $SMP_CLASSIFIER $SMP_ADD1 $SMP_ADD2 "--smp_alpha_type $SMP_ALPHA_TYPE"
+                done
+            done
+        done
+    done
+}
+
+res_transfer_stage() { # as the SAIL transfer: --no_save_heatmaps, so it never shares a heatmap cache with an in-domain eval
+    local D V VTAG VENC VDEC VSIZE T PUB STUDY TARGETS RUN CKPT X
+    for D in $DATASETS; do
+        TARGETS=$(xfer_targets $D)
+        if [ -z "$TARGETS" ]; then
+            echo "[transfer] $D: no public dataset of the same disease, nothing to transfer to" >&2
+            continue
+        fi
+        for V in $RES_VARIANTS; do
+            IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+            RUN=$(smp_run_v $D $VENC $VDEC $VSIZE)${RUN_SUFFIX}
+            CKPT="$MODEL_DIR/$RUN/checkpoint-best.pth"
+            train_finished "ms-$TAG-tr-res-$VTAG-$D" "$MODEL_DIR/$RUN" $SMP_EPOCHS $WB_P_SMP "$RUN/" || continue
+            have_ckpt "$CKPT" || continue
+            for T in $TARGETS; do
+                PUB=${T%%:*}
+                STUDY=${T#*:}
+                for X in $RES_XAI; do # one Slurm job per XAI method (XAI_ONLY)
+                    XAI_ONLY=$X WB_PROJECT=$WB_P_EVAL WB_KEYS="$(eval_keys "$CKPT" "$X" "$(pub_csv $PUB $STUDY)")" EXPECT_EVALS=1 \
+                        submit "ms-$TAG-xf-res-$VTAG-$D-$PUB-$X" finetune_retfound_${PUB}_eval.sh $STUDY SMP $SEG_CKPT "$CKPT" 2 512 \
+                        $X $SMP_STEP_PIXELS "$(pub_mask_dir $PUB)" $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE \
+                        $SMP_FUSION_DIM $SMP_ALIGN $VENC $VDEC $SMP_TARGET $SMP_SELECT $SMP_CLASSIFIER \
+                        $SMP_ADD1 $SMP_ADD2 "--smp_alpha_type $SMP_ALPHA_TYPE --no_save_heatmaps"
+                done
+            done
+        done
+    done
+}
+
+res_lesion_stage() { # layer maps of the OCTDL-trained variants on the full OCTDL test split, as the SAIL lesion stage
+    local D V VTAG VENC VDEC VSIZE RUN CKPT LABEL
+    for D in $PUBLIC_DATASETS; do
+        for V in $RES_VARIANTS; do
+            IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
+            LABEL="OCTDL_${D%_all}-res-$VTAG$PUB_SUFFIX" # --task: one output dir / results csv per variant and seed
+            RUN=$(pub_smp_run_v OCTDL $D $VENC $VDEC $VSIZE)
+            CKPT="$MODEL_DIR/$RUN/checkpoint-best.pth"
+            train_finished "ms-$PUB_TAG-tr-res-$VTAG-OCTDL-$D" "$MODEL_DIR/$RUN" $PUB_SMP_EPOCHS $WB_P_SMP "$RUN/" || continue
+            have_ckpt "$CKPT" || continue
+            submit "ms-$PUB_TAG-la-res-$VTAG-OCTDL-$D" run_xai_layermap_bs_octdl_testset.sh "$LABEL" $D SMP $SEG_CKPT \
+                "$CKPT" 512 $SMP_MODE $SMP_FUSE $SMP_ALPHA $VSIZE $SMP_FUSION_DIM $SMP_ALIGN \
+                $VENC $VDEC $SMP_TARGET $SMP_SELECT $SMP_CLASSIFIER $SMP_ADD1 $SMP_ADD2
+        done
+    done
+}
+
+if [ "$ONLY" = "sail-res" ]; then
+    case "$STAGE" in
+        train|eval|transfer|lesion) res_${STAGE}_stage ;;
+        *) echo "unknown stage '$STAGE' (train|eval|transfer|lesion)" >&2; exit 1 ;;
+    esac
+else
 case "$STAGE" in
     train) train_stage ;;
     eval) eval_stage ;;
@@ -592,6 +755,7 @@ case "$STAGE" in
     lesion) lesion_stage ;;
     *) echo "unknown stage '$STAGE' (train|eval|transfer|lesion)" >&2; exit 1 ;;
 esac
+fi
 SUMMARY="$SUBMITTED submitted$([ "$DRY_RUN" = "1" ] && echo ' (dry run)') ($RESUMED of them rerun after a failed/cancelled/incomplete attempt), $SKIP_DONE already done, $SKIP_QUEUED already queued/running, $SKIPPED not ready"
 if [ "$LIMIT_HIT" = "1" ]; then
     SUMMARY="$SUMMARY, $LEFT left: MAX_SLURM=$MAX_SLURM reached, rerun to continue"
