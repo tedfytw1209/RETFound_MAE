@@ -5,8 +5,10 @@
 #   r2-16 / r2-8   enc -1 / dec -1 (layer4, 16x16): decoder_to_encoder (16x16) / pool8 (8x8)
 # Each stage covers every dataset: UF (DME_binary AMD Glaucoma_binary ERM), OCTDL (DME AMD ERM), CellData (DME).
 #   train      UF + OCTDL + CellData trainings of every variant
-#   eval       XAI eval (hirescam gradcamv2 gradcam++) of each finished training: UF test split, OCTDL / CellData in-domain
-#   transfer   the UF checkpoints XAI-evaluated on the same-disease public split (DME -> OCTDL + CellData, AMD, ERM -> OCTDL)
+#   eval       XAI eval of each finished training, one Slurm job per method (RES_XAI, default gradcamv2 hirescam
+#              gradcam++ rise): UF test split, OCTDL / CellData in-domain
+#   transfer   the UF checkpoints XAI-evaluated on the same-disease public split (DME -> OCTDL + CellData, AMD, ERM -> OCTDL),
+#              one Slurm job per method as in eval
 #   lesion     layer maps of the OCTDL DME models on the full OCTDL test split
 # Seeds: default 42 = the original run (UF split tune8-eval2, public data without a seed); give others to run them too.
 #   bash multiseed_sail_resolution.sh train                            # original run
