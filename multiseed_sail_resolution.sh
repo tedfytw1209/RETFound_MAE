@@ -16,19 +16,80 @@
 #   bash multiseed_sail_resolution.sh transfer "1952 5235 8234 8386"   # the other seeds, one after another
 #   bash multiseed_sail_resolution.sh train "42 1952 5235 8234 8386"   # original run first, then the seeds
 #   DRY_RUN=1 bash multiseed_sail_resolution.sh train                  # print the jobs, submit nothing
+#   MAX_SLURM=300 bash multiseed_sail_resolution.sh eval "42 1952"    # stop at 300 queued jobs; rerun later to go on
 #   RES_VARIANTS="r2-8:-1:-1:pool8" DATASETS="DME_binary_all_split" bash multiseed_sail_resolution.sh train
-# Every multiseed_run_all.sh option applies (MAX_SLURM, RERUN_DONE, CHECK_CKPT, SEED_MODE, ...); rerunning skips what is
-# done or queued.
+# Every multiseed_run_all.sh option applies (RERUN_DONE, CHECK_CKPT, SEED_MODE, RES_XAI, ...).
+#
+# MAX_SLURM=N (0 = no limit, the default; as NC_submit_all.sh): never let your queue (squeue, pending + running, every job
+#   of yours) go above N. At the limit nothing more is submitted, the seeds not reached yet are not started, and the
+#   summary counts what is left: rerun the same command later to go on. DRY_RUN=1 counts its would-be submissions across
+#   seeds, so a dry run stops where the real one would.
+# Resume (multiseed_run_all.sh submit): rerunning the same command submits only what is missing:
+#   finished (wandb FINISHED with test_* metrics, else SLURM COMPLETED with every XAI evaluation in its log)  -> skipped
+#   queued or running (squeue, or a wandb run still running)                                                  -> skipped
+#   last attempt FAILED / CANCELLED / TIMEOUT / OUT_OF_MEMORY / ..., or a wandb run that did not finish       -> [resume] resubmitted
+#   eval / transfer / lesion whose training has not finished                                                  -> not ready (rerun later)
+#   never submitted                                                                                           -> submitted
+# (the original run, seed 42, is decided by SLURM alone: wandb is not read for it)
 STAGE=${1:-train}
 SEEDS=${2:-42}
-case "$STAGE" in
-    train|eval|transfer|lesion) ;;
-    *) echo "usage: bash multiseed_sail_resolution.sh <train|eval|transfer|lesion> [\"SEEDS\" (default 42 = original run)]" >&2
-       exit 1 ;;
-esac
-RC=0
+MAX_SLURM=${MAX_SLURM:-0}
+DRY_RUN=${DRY_RUN:-0}
+usage() {
+    echo "usage: bash multiseed_sail_resolution.sh <train|eval|transfer|lesion> [\"SEEDS\" (default 42 = original run)]" >&2
+    exit 1
+}
+
+# ── validation, before anything is submitted ──
+[ $# -le 2 ] || usage
+case "$STAGE" in train|eval|transfer|lesion) ;; *) usage ;; esac
+[[ "$MAX_SLURM" =~ ^[0-9]+$ ]] || { echo "[error] MAX_SLURM must be a non-negative integer (0 = no limit), got '$MAX_SLURM'" >&2; exit 1; }
+[ -n "${SEEDS// /}" ] || { echo "[error] no seeds given" >&2; exit 1; }
 for SEED in $SEEDS; do
-    echo "=== sail-res $STAGE, seed $SEED ==="
-    ONLY=sail-res bash multiseed_run_all.sh "$SEED" "$STAGE" || RC=1
+    [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "[error] bad seed '$SEED' (digits only)" >&2; exit 1; }
 done
+export MAX_SLURM DRY_RUN
+
+TALLY=$(mktemp) || exit 1
+trap 'rm -f "$TALLY"' EXIT
+RC=0
+LIMIT_SEED=""
+NOT_STARTED=""
+DRY_BASE=0
+for SEED in $SEEDS; do
+    if [ -n "$LIMIT_SEED" ]; then
+        NOT_STARTED="$NOT_STARTED $SEED"
+        continue
+    fi
+    echo "=== sail-res $STAGE, seed $SEED ==="
+    LINES=$(grep -c . "$TALLY")
+    if ! MS_TALLY=$TALLY MS_DRY_BASE=$DRY_BASE ONLY=sail-res bash multiseed_run_all.sh "$SEED" "$STAGE"; then
+        echo "[error] sail-res $STAGE, seed $SEED: multiseed_run_all.sh failed" >&2
+        RC=1
+        continue
+    fi
+    if [ "$(grep -c . "$TALLY")" -le "$LINES" ]; then
+        echo "[error] sail-res $STAGE, seed $SEED: no counts reported" >&2
+        RC=1
+        continue
+    fi
+    read -r _ SUB _ _ _ _ _ HIT < <(tail -n 1 "$TALLY")
+    DRY_BASE=$((DRY_BASE + SUB))
+    [ "$HIT" = "1" ] && LIMIT_SEED=$SEED
+done
+
+# ── summary over every seed ──
+read -r S R D Q N L < <(awk '{ s += $2; r += $3; d += $4; q += $5; n += $6; l += $7 }
+    END { print s + 0, r + 0, d + 0, q + 0, n + 0, l + 0 }' "$TALLY")
+DRY=""
+[ "$DRY_RUN" = "1" ] && DRY=" (DRY_RUN=1)"
+echo "multiseed_sail_resolution $STAGE$DRY, seeds $SEEDS: $S submitted ($R of them rerun after a failed / cancelled /" \
+    "incomplete attempt), $D skipped (done), $Q skipped (queued/running), $N not ready (training not finished)"
+if [ -n "$LIMIT_SEED" ]; then
+    echo "  $L left at seed $LIMIT_SEED${NOT_STARTED:+, seeds not started:$NOT_STARTED}: MAX_SLURM=$MAX_SLURM reached," \
+        "rerun the same command later to continue"
+fi
+if [ "$N" -gt 0 ]; then
+    echo "  rerun the same command once the trainings finish to submit the $N not-ready job(s)"
+fi
 exit $RC

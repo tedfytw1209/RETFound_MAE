@@ -323,8 +323,9 @@ def res_args(tag, alpha_type=True):
     return a if alpha_type else a[:9] + a[10:]  # the public SMP scripts take no alpha-type argument
 
 
-def run_res(*args, **extra):
-    return subprocess.run(['bash', '-c', ENV_STUBS + 'bash "$@"', 'res', 'multiseed_sail_resolution.sh', *args],
+def run_res(*args, slurm=False, **extra):
+    return subprocess.run(['bash', '-c', ENV_STUBS + (SLURM_STUBS if slurm else '') + 'bash "$@"', 'res',
+                           'multiseed_sail_resolution.sh', *args],
                           cwd=REPO, env=_env(**extra), capture_output=True, text=True)
 
 
@@ -441,6 +442,42 @@ def sacct_rows(items, workdir):
 def slurm_env(tmp_path, squeue=(), sacct=(), workdir='/nonexistent'):
     return dict(FAKE_SQUEUE='\n'.join(squeue), FAKE_SACCT='\n'.join(sacct_rows(sacct, workdir)),
                 FAKE_STATE=str(tmp_path / 'queue.txt'))
+
+
+def test_sail_res_max_slurm_stops_the_seed_loop_then_a_rerun_finishes_without_duplicates(tmp_path):
+    seeds = '42 1952 5235'
+    first = run_res('train', seeds, slurm=True, MAX_SLURM='40', **slurm_env(tmp_path))
+    names = _names(first)
+    # seed 42: all 32 trainings (queue 32 < 40); seed 1952: 8 more, then the limit; seed 5235 is not started
+    assert first.returncode == 0 and len(names) == 40 and len(set(names)) == 40
+    assert sum(n.startswith('ms-orig-') for n in names) == 32 and not any('5235' in n for n in names)
+    assert '=== sail-res train, seed 5235 ===' not in first.stdout
+    assert '40 submitted' in first.stdout
+    assert '24 left at seed 1952, seeds not started: 5235: MAX_SLURM=40 reached' in first.stdout
+    # later: those 40 COMPLETED, the queue is empty -> the rerun submits only what is left, up to the limit again
+    (tmp_path / 'second').mkdir()
+    second = run_res('train', seeds, slurm=True, MAX_SLURM='40', **slurm_env(tmp_path / 'second', sacct=names))
+    rest = _names(second)
+    assert second.returncode == 0 and not set(rest) & set(names)
+    assert len(rest) == 40 and '16 left at seed 5235' in second.stdout and '40 skipped (done)' in second.stdout
+    (tmp_path / 'third').mkdir()
+    third = run_res('train', seeds, slurm=True, MAX_SLURM='40', **slurm_env(tmp_path / 'third', sacct=names + rest))
+    assert len(_names(third)) == 16 and 'left' not in third.stdout
+    assert len(set(names + rest + _names(third))) == 3 * 32
+
+
+def test_sail_res_max_slurm_dry_run_counts_across_seeds(tmp_path):
+    res = run_res('train', '42 1952 5235', slurm=True, DRY_RUN='1', MAX_SLURM='40', **slurm_env(tmp_path))
+    jobs = [l for l in res.stdout.splitlines() if ' sbatch --job-name=ms-' in l]
+    assert res.returncode == 0 and len(jobs) == 40 and not (tmp_path / 'queue.txt').exists()
+    assert '40 submitted' in res.stdout and '(DRY_RUN=1)' in res.stdout and 'seeds not started: 5235' in res.stdout
+
+
+def test_sail_res_rejects_bad_max_slurm_seeds_and_stage():
+    for args, extra in ((('train',), {'MAX_SLURM': 'many'}), (('train', '42 x'), {}), (('test',), {}),
+                        (('train', ' '), {})):
+        res = run_res(*args, **extra)
+        assert res.returncode != 0 and 'CMD ' not in res.stdout and '===' not in res.stdout
 
 
 def test_run_all_resume_skips_completed_and_queued_jobs(tmp_path):

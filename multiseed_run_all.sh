@@ -14,6 +14,8 @@
 #      PUB_MODEL_DIR=DIR       where the OCTDL/CellData baseline trainings write their run dirs (they pass no --output_dir:
 #                              default ./output_dir of the directory this is run from, which is where their jobs start)
 #      MAX_SLURM=N             never let your queue (squeue, pending + running) go above N jobs: stop and report what is left
+#      MS_TALLY=<file>         append "<seed> submitted resumed done queued not_ready left limit_hit" (for a seed loop)
+#      MS_DRY_BASE=N           DRY_RUN + MAX_SLURM: N jobs already "submitted" by earlier calls of the same dry run
 #      RERUN_DONE=1            resubmit jobs that already finished (default: skip them)
 #      WANDB_CHECK=0           do not read wandb (default: read it when it can be queried; WANDB_ENTITY=<team> if needed)
 #      CHECK_CKPT=0            eval: submit even if the checkpoint is not there yet / the training job is still running
@@ -389,7 +391,9 @@ submit() {
         local count
         count=$(printf '%s\n' "$queued" | grep -c .)
         if [ "$DRY_RUN" = "1" ]; then
-            count=$((count + SUBMITTED)) # nothing was really submitted: count what this dry run would have added
+            # nothing was really submitted: count what this dry run would have added (MS_DRY_BASE: what earlier calls of
+            # the same dry run added, e.g. the earlier seeds of multiseed_sail_resolution.sh)
+            count=$((count + SUBMITTED + ${MS_DRY_BASE:-0}))
         fi
         if [ "$count" -ge "$MAX_SLURM" ]; then
             echo "[limit] $count jobs in the queue >= MAX_SLURM=$MAX_SLURM: stopping here (rerun later; finished jobs are skipped)" >&2
@@ -761,3 +765,7 @@ if [ "$LIMIT_HIT" = "1" ]; then
     SUMMARY="$SUMMARY, $LEFT left: MAX_SLURM=$MAX_SLURM reached, rerun to continue"
 fi
 echo "[multiseed_run_all] SEED=$SEED stage=$STAGE: $SUMMARY"
+# MS_TALLY=<file>: append this call's counts for a caller looping over seeds (multiseed_sail_resolution.sh)
+if [ -n "${MS_TALLY:-}" ]; then
+    echo "$SEED $SUBMITTED $RESUMED $SKIP_DONE $SKIP_QUEUED $SKIPPED $LEFT $LIMIT_HIT" >> "$MS_TALLY"
+fi
