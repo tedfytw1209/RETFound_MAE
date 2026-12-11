@@ -16,6 +16,10 @@
 #      MAX_SLURM=N             never let your queue (squeue, pending + running) go above N jobs: stop and report what is left
 #      MS_TALLY=<file>         append "<seed> submitted resumed done queued not_ready left limit_hit" (for a seed loop)
 #      MS_DRY_BASE=N           DRY_RUN + MAX_SLURM: N jobs already "submitted" by earlier calls of the same dry run
+#      MS_WANDB_TAGS=a,b       wandb tags of the runs this call submits (WANDB_TAGS in the job env, read by wandb.init).
+#                              Default: "main,multiseed" for the eval stage (UF XAI eval, incl. its sail-enc jobs), as the
+#                              earlier runs of it were tagged by hand; none for the other stages and for ONLY=sail-res.
+#                              MS_WANDB_TAGS= (empty) tags nothing
 #      RERUN_DONE=1            resubmit jobs that already finished (default: skip them)
 #      WANDB_CHECK=0           do not read wandb (default: read it when it can be queried; WANDB_ENTITY=<team> if needed)
 #      CHECK_CKPT=0            eval: submit even if the checkpoint is not there yet / the training job is still running
@@ -103,6 +107,14 @@ fi
 case "$MAX_SLURM" in
     ''|*[!0-9]*) echo "MAX_SLURM must be a non-negative integer (0 = no limit), got '$MAX_SLURM'" >&2; exit 1 ;;
 esac
+# wandb tags of the submitted runs (no script passes tags= to wandb.init, so the WANDB_TAGS env var of the job applies)
+if [ -n "${MS_WANDB_TAGS+x}" ]; then
+    JOB_TAGS=$MS_WANDB_TAGS
+elif [ "$STAGE" = "eval" ] && [ "$ONLY" != "sail-res" ]; then
+    JOB_TAGS="main,multiseed"
+else
+    JOB_TAGS=""
+fi
 data_type="IRB2024_v5_all"
 MODEL_DIR=${MODEL_DIR:-"/orange/ruogu.fang/tienyuchang/RETfound_results"}
 SEG_CKPT="/blue/ruogu.fang/tienyuchang/RETFound_MAE/Seg_checkpoints/best_model_multiclass_resnet50_new.pth"
@@ -214,6 +226,7 @@ SKIP_QUEUED=0
 RESUMED=0
 LEFT=0
 LIMIT_HIT=0
+SBATCH_FAILED=0
 SLURM_USER=${USER:-$(whoami)}
 HAVE_SLURM=0
 if command -v squeue >/dev/null 2>&1 && command -v sacct >/dev/null 2>&1; then
@@ -404,12 +417,25 @@ submit() {
     fi
     if [ -n "$resume_msg" ]; then
         echo "$resume_msg" >&2
-        RESUMED=$((RESUMED + 1))
     fi
     local job_mode=${SUBMIT_MODE:-$SEED_MODE} xai_only=${XAI_ONLY:-}
-    echo "SEED=$JOB_SEED SEED_MODE=$job_mode ${xai_only:+XAI_ONLY=$xai_only }sbatch --job-name=$name $*"
+    echo "SEED=$JOB_SEED SEED_MODE=$job_mode ${xai_only:+XAI_ONLY=$xai_only }${JOB_TAGS:+WANDB_TAGS=$JOB_TAGS }sbatch --job-name=$name $*"
     if [ "$DRY_RUN" != "1" ]; then
-        SEED=$JOB_SEED SEED_MODE=$job_mode XAI_ONLY=$xai_only sbatch --job-name="$name" "$@"
+        # a refused job (e.g. the QOS per-user submit limit) must not be counted as submitted: stop, so a rerun picks it up
+        if ! (
+            export SEED="$JOB_SEED" SEED_MODE="$job_mode" XAI_ONLY="$xai_only"
+            if [ -n "$JOB_TAGS" ]; then export WANDB_TAGS="$JOB_TAGS"; fi
+            sbatch --job-name="$name" "$@"
+        ); then
+            echo "[error] sbatch refused $name (submit limit?): stopping here, nothing after it was submitted (rerun later)" >&2
+            LIMIT_HIT=1
+            SBATCH_FAILED=1
+            LEFT=$((LEFT + 1))
+            return
+        fi
+    fi
+    if [ -n "$resume_msg" ]; then
+        RESUMED=$((RESUMED + 1))
     fi
     SUBMITTED=$((SUBMITTED + 1))
 }
@@ -761,7 +787,9 @@ case "$STAGE" in
 esac
 fi
 SUMMARY="$SUBMITTED submitted$([ "$DRY_RUN" = "1" ] && echo ' (dry run)') ($RESUMED of them rerun after a failed/cancelled/incomplete attempt), $SKIP_DONE already done, $SKIP_QUEUED already queued/running, $SKIPPED not ready"
-if [ "$LIMIT_HIT" = "1" ]; then
+if [ "$SBATCH_FAILED" = "1" ]; then
+    SUMMARY="$SUMMARY, $LEFT left: sbatch refused a job, rerun to continue"
+elif [ "$LIMIT_HIT" = "1" ]; then
     SUMMARY="$SUMMARY, $LEFT left: MAX_SLURM=$MAX_SLURM reached, rerun to continue"
 fi
 echo "[multiseed_run_all] SEED=$SEED stage=$STAGE: $SUMMARY"
