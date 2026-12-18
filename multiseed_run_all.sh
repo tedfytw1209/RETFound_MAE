@@ -15,7 +15,11 @@
 #   DRY_RUN=1 bash multiseed_run_all.sh 1952 train   # print the commands, submit nothing
 # env: SEED_MODE=split|train   UF seed mode (default split); OCTDL/CellData always vary the training seed only
 #      DATASETS="..."          UF datasets (default: DME_binary AMD Glaucoma_binary ERM)
-#      PUBLIC_DATASETS="..."   OCTDL/CellData studies (default: DME_all)
+#      OCTDL_STUDIES="..."     OCTDL studies trained in the train stage: 4 baselines + SAIL each (default: DME_all AMD_all ERM_all)
+#      CELLDATA_STUDIES="..."  CellData (OCT2017) studies trained in the train stage: 4 baselines each (default: DME_all;
+#                              OCT2017 has no AMD/ERM)
+#      LESION_STUDIES="..."    OCTDL studies of the lesion / lesion-xf layer maps (default: DME_all; each must be in
+#                              OCTDL_STUDIES for lesion, and have a same-disease UF dataset for lesion-xf)
 #      PUB_MODEL_DIR=DIR       where the OCTDL/CellData baseline trainings write their run dirs (they pass no --output_dir:
 #                              default ./output_dir of the directory this is run from, which is where their jobs start;
 #                              for seed 42 (the original run) default $MODEL_DIR, where those runs were moved)
@@ -107,7 +111,13 @@ WANDB_CHECK=${WANDB_CHECK:-1}
 WANDB_STATUS_CMD=${WANDB_STATUS_CMD:-"python multiseed_wandb_status.py"}
 WANDB_ENTITY=${WANDB_ENTITY:-}
 DATASETS=${DATASETS:-"DME_binary_all_split AMD_all_split Glaucoma_binary_all_split ERM_all_split"}
-PUBLIC_DATASETS=${PUBLIC_DATASETS:-"DME_all"}
+if [ -n "${PUBLIC_DATASETS+x}" ]; then
+    echo "PUBLIC_DATASETS is replaced by OCTDL_STUDIES / CELLDATA_STUDIES (train) and LESION_STUDIES (lesion, lesion-xf)" >&2
+    exit 1
+fi
+OCTDL_STUDIES=${OCTDL_STUDIES:-"DME_all AMD_all ERM_all"}
+CELLDATA_STUDIES=${CELLDATA_STUDIES:-"DME_all"}
+LESION_STUDIES=${LESION_STUDIES:-"DME_all"}
 ONLY=${ONLY:-all}
 SAIL_ENC_XAI=${SAIL_ENC_XAI:-"rise"}
 if [ "$ONLY" != "all" ] && [ "$ONLY" != "sail-enc" ] && [ "$ONLY" != "sail-res" ]; then
@@ -216,12 +226,22 @@ base_run() { echo "$1-$data_type-all-$2-OCT-bs32ep50lr5e-4optadamw-defaulteval-t
 smp_run_v() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$2$3-$SMP_ALPHA-$4-$SMP_CLASSIFIER-alpha$SMP_ALPHA_TYPE-$SMP_ADD1-$SMP_ADD2-"; } # <dataset> <enc_idx> <dec_idx> <size_match>, no seed suffix
 smp_run() { smp_run_v "$1" "$SMP_ENC_IDX" "$SMP_DEC_IDX" "$SMP_SIZE_MATCH"; } # <dataset>, no seed suffix
 enc_run() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SAIL_ENC_MODE-smp$SAIL_ENC_FUSE-$SAIL_ENC_ALIGN-$SAIL_ENC_FUSION_DIM-fea$SAIL_ENC_ENC_IDX$SAIL_ENC_DEC_IDX-$SAIL_ENC_ALPHA-$SAIL_ENC_SIZE_MATCH-$SAIL_ENC_CLASSIFIER-alpha$SAIL_ENC_ALPHA_TYPE-$SAIL_ENC_ADD1-$SAIL_ENC_ADD2-"; } # <dataset>, no seed suffix
+if [ "$ORIGINAL" = "1" ]; then
+    # The original (default-seed) UF runs carry older names (NCex_sbatch_common.sh ref_ckpt, KDD_UF_transfer_public_*.sh):
+    # baselines bs16 (finetune_retfound_UFbenchmark_irb2024v5_full.sh, before full2's bs32), and SAIL / sail-enc without
+    # the alpha<type> field (added to the SMP run names later). Only transfer / lesion-xf read these (train/eval refuse
+    # seed 42); the sail-res variants were trained by this runner, so smp_run_v keeps the current names.
+    base_run() { echo "$1-$data_type-all-$2-OCT-bs16ep50lr5e-4optadamw-defaulteval-trsub0--"; }
+    smp_run() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SMP_MODE-smp$SMP_FUSE-$SMP_ALIGN-$SMP_FUSION_DIM-fea$SMP_ENC_IDX$SMP_DEC_IDX-$SMP_ALPHA-$SMP_SIZE_MATCH-$SMP_CLASSIFIER-$SMP_ADD1-$SMP_ADD2-"; }
+    enc_run() { echo "$1-$data_type-all-$SEG_CKPT-OCT-bs16ep100lr5e-4optadamw-defaulteval-trsub0-$SAIL_ENC_MODE-smp$SAIL_ENC_FUSE-$SAIL_ENC_ALIGN-$SAIL_ENC_FUSION_DIM-fea$SAIL_ENC_ENC_IDX$SAIL_ENC_DEC_IDX-$SAIL_ENC_ALPHA-$SAIL_ENC_SIZE_MATCH-$SAIL_ENC_CLASSIFIER-$SAIL_ENC_ADD1-$SAIL_ENC_ADD2-"; }
+fi
 pub_run() { # <OCTDL|Celldata> <dataset> <finetuned model>
     case "$1" in
         OCTDL) echo "$2-OCTDL-all-$3-OCT-bs16ep50lr5e-4optadamw-defaulteval--$PUB_SUFFIX" ;;
         Celldata) echo "$2-CellData-all-$3-OCT-bs16ep3lr5e-4optadamw-defaulteval--$PUB_SUFFIX" ;;
     esac
 }
+pub_studies() { case "$1" in OCTDL) echo "$OCTDL_STUDIES" ;; Celldata) echo "$CELLDATA_STUDIES" ;; esac; } # train stage
 pub_smp_epochs() { case "$1" in OCTDL) echo $PUB_SMP_EPOCHS ;; Celldata) echo $CELLDATA_SMP_EPOCHS ;; esac; }
 pub_smp_run_v() { # <OCTDL|Celldata> <study> <enc_idx> <dec_idx> <size_match>: finetune_retfound_<PUB>_smp.sh run name, with the seed suffix
     local data=OCTDL
@@ -535,15 +555,19 @@ train_stage() {
         fi
     done
     want all || return 0
-    for D in $PUBLIC_DATASETS; do
-        for PUB in OCTDL Celldata; do
+    # public data (OCTDL_STUDIES / CELLDATA_STUDIES): the 4 baselines per study; wandb (finished run of the same name) skips
+    # what is already trained, also runs made by hand before these job names existed
+    for PUB in OCTDL Celldata; do
+        for D in $(pub_studies $PUB); do
             for B in "${BASELINES[@]}"; do
                 read -r MODEL FT SIZE <<< "$B"
                 WB_PROJECT=$WB_P_TRAIN WB_KEYS="$(pub_run $PUB $D $FT)/" \
                     submit "ms-$PUB_TAG-tr-$PUB-$D-$MODEL" finetune_retfound_$PUB.sh $D $MODEL $FT 5e-4 2 0.05 default OCT 0
             done
         done
-        # OCTDL SAIL (fuse) for the lesion stage: the SMP row of run_xai_layermap_multirun_octdl_testset.sh
+    done
+    for D in $OCTDL_STUDIES; do
+        # OCTDL SAIL (fuse), also for the lesion stage: the SMP row of run_xai_layermap_multirun_octdl_testset.sh
         WB_PROJECT=$WB_P_SMP WB_KEYS="$(pub_smp_run $D)/" \
             submit "ms-$PUB_TAG-tr-OCTDL-$D-sail" finetune_retfound_OCTDL_smp.sh $D SMP $SEG_CKPT $PUB_SMP_LR 2 1e-4 default OCT 0 \
             $SMP_MODE $SMP_FUSE $SMP_ALPHA $SMP_SIZE_MATCH $SMP_FUSION_DIM $SMP_ALIGN $SMP_ENC_IDX $SMP_DEC_IDX \
@@ -652,7 +676,7 @@ transfer_stage() {
 lesion_stage() {
     local B MODEL FT SIZE RUN DIR LABEL
     want all || return 0
-    for D in $PUBLIC_DATASETS; do
+    for D in $LESION_STUDIES; do
         LABEL="OCTDL_${D%_all}$PUB_SUFFIX" # OCTDL_DME-seed<k>: --task, so the heatmaps and <task>_results.csv of each seed stay apart
         for B in "${BASELINES[@]}"; do
             read -r MODEL FT SIZE <<< "$B"
@@ -675,7 +699,7 @@ lesion_stage() {
 
 # transfer lesion alignment: the lesion stage's layer maps, but of the UF models of this seed (4 baselines + SAIL fuse,
 # as the transfer stage) applied to the full OCTDL test split of their same-disease study (xfer_targets), for the OCTDL
-# studies in PUBLIC_DATASETS. --task OCTDL_<study>-xfUF<UF seed suffix>, so the maps never mix with the lesion stage's
+# studies in LESION_STUDIES. --task OCTDL_<study>-xfUF<UF seed suffix>, so the maps never mix with the lesion stage's
 # OCTDL-trained ones (OCTDL_<study>[-seed<k>]) in the shared output dir.
 lesion_xf_stage() {
     local B MODEL FT SIZE T STUDY LABEL CKPT
@@ -684,7 +708,7 @@ lesion_xf_stage() {
         for T in $(xfer_targets $D); do
             [ "${T%%:*}" = "OCTDL" ] || continue
             STUDY=${T#*:}
-            case " $PUBLIC_DATASETS " in *" $STUDY "*) ;; *) continue ;; esac
+            case " $LESION_STUDIES " in *" $STUDY "*) ;; *) continue ;; esac
             LABEL="OCTDL_${STUDY%_all}-xfUF${RUN_SUFFIX}"
             for B in "${BASELINES[@]}"; do
                 read -r MODEL FT SIZE <<< "$B"
@@ -804,7 +828,7 @@ res_transfer_stage() { # as the SAIL transfer: --no_save_heatmaps, so it never s
 
 res_lesion_stage() { # layer maps of the OCTDL-trained variants on the full OCTDL test split, as the SAIL lesion stage
     local D V VTAG VENC VDEC VSIZE RUN CKPT LABEL
-    for D in $PUBLIC_DATASETS; do
+    for D in $LESION_STUDIES; do
         for V in $RES_VARIANTS; do
             IFS=: read -r VTAG VENC VDEC VSIZE <<< "$V"
             LABEL="OCTDL_${D%_all}-res-$VTAG$PUB_SUFFIX" # --task: one output dir / results csv per variant and seed

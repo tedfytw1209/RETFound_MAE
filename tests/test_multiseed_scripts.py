@@ -191,8 +191,8 @@ def _names(res):
 def test_run_all_train_submits_every_job_with_the_seed():
     res = run_all('1952', 'train')
     cmds = _cmds(res)
-    # 4 UF datasets x (4 baselines + SAIL + sail-enc) + OCTDL and CellData x 4 baselines + OCTDL SAIL (lesion stage)
-    assert res.returncode == 0 and len(cmds) == 4 * 6 + 2 * 4 + 1
+    # 4 UF datasets x (4 baselines + SAIL + sail-enc) + OCTDL DME/AMD/ERM x (4 baselines + SAIL) + CellData DME x 4 baselines
+    assert res.returncode == 0 and len(cmds) == 4 * 6 + 3 * 5 + 4
     assert all(c.startswith('sbatch [SEED=1952 MODE=split] ') for c in cmds)
     assert not any('baseline_multirun_XAI_model_train.sh' in c for c in cmds)  # one job per model, no driver
     assert sum('irb2024v5_full2.sh' in c for c in cmds) == 4 * 4
@@ -200,6 +200,10 @@ def test_run_all_train_submits_every_job_with_the_seed():
     assert sum('finetune_retfound_OCTDL.sh DME_all' in c for c in cmds) == 4
     assert sum('finetune_retfound_Celldata.sh DME_all' in c for c in cmds) == 4
     assert sum('finetune_retfound_OCTDL_smp.sh DME_all SMP ' in c for c in cmds) == 1
+    for st in ('AMD_all', 'ERM_all'):
+        assert sum(f'finetune_retfound_OCTDL.sh {st} ' in c for c in cmds) == 4
+        assert sum(f'finetune_retfound_OCTDL_smp.sh {st} SMP ' in c for c in cmds) == 1
+        assert not any(f'finetune_retfound_Celldata.sh {st} ' in c for c in cmds)
     for model in ('timm_efficientnet-b4', 'resnet-50', 'vit-base-patch16-224', 'RETFound_mae'):
         assert sum(f' DME_binary_all_split {model} ' in c for c in cmds) == 1  # the models the driver would have submitted
     assert any(c.endswith('DME_binary_all_split timm_efficientnet-b4 timm_efficientnet-b4 5e-4 2 0.05 default OCT 0') for c in cmds)
@@ -212,7 +216,14 @@ def test_run_all_passes_seed_mode_through():
 
 def test_run_all_job_names_are_unique_and_encode_mode_seed_and_kind():
     names = _names(run_all('1952', 'train'))
-    assert len(names) == len(set(names)) == 33
+    assert len(names) == len(set(names)) == 43
+    # OCTDL: DME, AMD, ERM (4 baselines + SAIL each); CellData (OCT2017): DME only (4 baselines)
+    for st in ('DME_all', 'AMD_all', 'ERM_all'):
+        assert f'ms-train-1952-tr-OCTDL-{st}-resnet-50' in names and f'ms-train-1952-tr-OCTDL-{st}-sail' in names
+    assert sorted(n for n in names if '-Celldata-' in n) == sorted(
+        f'ms-train-1952-tr-Celldata-DME_all-{m}' for m in ('RETFound_mae', 'resnet-50', 'vit-base-patch16-224', 'timm_efficientnet-b4'))
+    assert _names(run_all('1952', 'train', OCTDL_STUDIES='DME_all')) == [n for n in names if '-AMD_all-' not in n and '-ERM_all-' not in n]
+    assert run_all('1952', 'train', PUBLIC_DATASETS='DME_all').returncode != 0  # replaced: never silently ignored
     assert 'ms-split-1952-tr-base-DME_binary_all_split-resnet-50' in names
     assert 'ms-split-1952-tr-sail-AMD_all_split' in names and 'ms-split-1952-tr-enc-ERM_all_split' in names
     assert 'ms-train-1952-tr-OCTDL-DME_all-vit-base-patch16-224' in names  # public data always varies the training seed
@@ -257,8 +268,8 @@ def test_run_all_dry_run_lists_every_job_and_submits_nothing():
     res = run_all('1952', 'train', DRY_RUN='1')
     jobs = [l for l in res.stdout.splitlines() if l.startswith('SEED=1952 SEED_MODE=split sbatch --job-name=ms-')]
     assert res.returncode == 0 and 'CMD ' not in res.stdout  # nothing was handed to sbatch
-    assert len(jobs) == 33
-    assert '33 submitted (dry run) (0 of them rerun' in res.stdout and '0 already done, 0 already queued/running, 0 not ready' in res.stdout
+    assert len(jobs) == 43
+    assert '43 submitted (dry run) (0 of them rerun' in res.stdout and '0 already done, 0 already queued/running, 0 not ready' in res.stdout
 
 
 ENC_ARGS = ('enc', 'weighted_sum', '0.5', 'decoder_to_encoder', '0', 'pre', '-1', '-1', 'conv', 'scalar')
@@ -282,7 +293,7 @@ def test_sail_enc_tmp_train_submits_only_sail_enc():
 
 def test_run_all_only_sail_enc_matches_tmp_script():
     assert _cmds(run_all('1952', 'train', ONLY='sail-enc')) == _cmds(run_tmp('1952', 'train'))
-    assert len(_cmds(run_all('1952', 'train'))) == 33  # default still runs everything
+    assert len(_cmds(run_all('1952', 'train'))) == 43  # default still runs everything
 
 
 def test_sail_enc_eval_resumes_the_training_run_dir_and_uses_rise():
@@ -349,7 +360,7 @@ def test_sail_res_train_submits_every_variant_on_uf_octdl_and_celldata(seed, tag
                 [c] = [c for c, n in zip(cmds, names) if n == f'ms-{pub_tag}-tr-res-{v}-{pub}-{st}']
                 assert f'finetune_retfound_{pub}_smp.sh {st} SMP {SEG_CKPT} 1e-4 2 1e-4 default OCT 0 ' in c
                 assert c.endswith(' '.join(res_args(v, alpha_type=False)))
-    assert len(_cmds(run_all('1952', 'train'))) == 33  # never part of ONLY=all
+    assert len(_cmds(run_all('1952', 'train'))) == 43  # never part of ONLY=all
 
 
 def test_sail_res_original_run_trains_without_seed_flags():
@@ -424,7 +435,7 @@ def test_sail_res_defaults_to_the_original_run_then_other_seeds_in_order():
     assert run_res('bogus').returncode != 0
 
 
-UF1 = dict(DATASETS='DME_binary_all_split', PUBLIC_DATASETS=' ')  # one UF dataset, no public data: 6 train jobs
+UF1 = dict(DATASETS='DME_binary_all_split', OCTDL_STUDIES=' ', CELLDATA_STUDIES=' ')  # one UF dataset, no public data: 6 train jobs
 TR = [f'ms-split-1952-tr-base-DME_binary_all_split-{m}' for m in
       ('RETFound_mae', 'resnet-50', 'vit-base-patch16-224', 'timm_efficientnet-b4')]
 TR += ['ms-split-1952-tr-sail-DME_binary_all_split', 'ms-split-1952-tr-enc-DME_binary_all_split']
@@ -723,11 +734,11 @@ def ev_table(job_status, runs=None):
 
 def test_wandb_run_names_in_the_shell_match_what_the_training_scripts_produce():
     names = _train_wandb_names()
-    assert len(names) == 33 and len({n for _, n in names.values()}) == 33
+    assert len(names) == 43 and len({n for _, n in names.values()}) == 43
     res = run_all('1952', 'train', **wb_env(**wb_tables({job: 'finished' for job in names})))
-    assert res.returncode == 0 and not _names(res)  # every one of the 33 recognized as finished
-    assert res.stderr.count('[skip] already done (wandb: finished)') == 33 and 'warning' not in res.stderr
-    assert '0 submitted (0 of them rerun' in res.stdout and '33 already done' in res.stdout
+    assert res.returncode == 0 and not _names(res)  # every one of the 43 recognized as finished
+    assert res.stderr.count('[skip] already done (wandb: finished)') == 43 and 'warning' not in res.stderr
+    assert '0 submitted (0 of them rerun' in res.stdout and '43 already done' in res.stdout
 
 
 def test_wandb_eval_keys_match_the_checkpoint_and_method_the_eval_runs_record():
@@ -965,12 +976,20 @@ def test_lesion_resume_skips_completed_jobs_by_slurm_state(tmp_path):
     assert 'warning: no wandb run' not in res.stderr  # its runs log no test_* metrics: wandb is not consulted
 
 
+ORIG_SAIL = 'fuse-smpweighted_sum-pre-9-fea-2-1-0.5-decoder_to_encoder-conv---seg_mask---smp_learnable_alpha-'
+
+
 def test_seed_42_runs_transfer_and_lesion_on_the_original_checkpoints():
     xf = run_all('42', 'transfer', CHECK_CKPT='0')
     assert xf.returncode == 0 and len(_names(xf)) == 24 and all(n.startswith('ms-orig-xf-') for n in _names(xf))
     assert all(c.startswith('sbatch [SEED= MODE=split] ') for c in _cmds(xf))  # SEED unset: original run names
     [base] = [c for c, n in zip(_cmds(xf), _names(xf)) if n == 'ms-orig-xf-base-AMD_all_split-OCTDL-resnet-50']
-    assert f' {MODEL_DIR}/AMD_all_split-IRB2024_v5_all-all-microsoft/resnet-50-OCT-bs32ep50lr5e-4optadamw-defaulteval-trsub0--/' in base
+    # the original UF runs have older names (NCex_sbatch_common.sh ref_ckpt): baselines bs16, SAIL without alpha<type>
+    assert f' {MODEL_DIR}/AMD_all_split-IRB2024_v5_all-all-microsoft/resnet-50-OCT-bs16ep50lr5e-4optadamw-defaulteval-trsub0--/' in base
+    by_name = dict(zip(_names(xf), _cmds(xf)))
+    assert f'-trsub0-{ORIG_SAIL}/checkpoint-best.pth ' in by_name['ms-orig-xf-sail-DME_binary_all_split-OCTDL']
+    assert ('-trsub0-enc-smpweighted_sum-pre-0-fea-1-1-0.5-decoder_to_encoder-conv---/checkpoint-best.pth '
+            in by_name['ms-orig-xf-enc-DME_binary_all_split-OCTDL'])
     la = run_all('42', 'lesion', CHECK_CKPT='0')
     assert [n for n in _names(la)][-1] == 'ms-orig-la-OCTDL-DME_all-sail' and len(_names(la)) == 5
     # as run_xai_layermap_multirun_octdl_testset.sh: task OCTDL_DME, the OCTDL baselines read from RETfound_results
@@ -1003,10 +1022,17 @@ def test_lesion_xf_maps_the_uf_models_of_this_seed_on_the_octdl_test_split(tmp_p
     assert cmds[4].endswith(' 512 fuse weighted_sum 0.5 decoder_to_encoder 9 pre -2 -1 head -1 conv --seg_mask '
                             '--smp_learnable_alpha')
     # more OCTDL studies -> the UF models of the same disease; waits for the UF trainings; seed 42 = the original models
-    more = run_all('1952', 'lesion-xf', CHECK_CKPT='0', PUBLIC_DATASETS='DME_all AMD_all ERM_all')
+    more = run_all('1952', 'lesion-xf', CHECK_CKPT='0', LESION_STUDIES='DME_all AMD_all ERM_all')
     assert len(_names(more)) == 15 and ' OCTDL_AMD-xfUF-s1952 AMD_all ' in _cmds(more)[5]
     wait = run_all('1952', 'lesion-xf', MODEL_DIR=str(tmp_path))
     assert not _cmds(wait) and wait.stderr.count('[skip] training not finished') == 5
     orig = run_all('42', 'lesion-xf', CHECK_CKPT='0')
     assert orig.returncode == 0 and len(_names(orig)) == 5 and all(n.startswith('ms-orig-lx-') for n in _names(orig))
     assert all(' OCTDL_DME-xfUF DME_all ' in c and c.startswith('sbatch [SEED= MODE=split] ') for c in _cmds(orig))
+    oc = _cmds(orig)
+    assert (f' {MODEL_DIR}/DME_binary_all_split-IRB2024_v5_all-all-RETFound_mae_natureOCT-OCT-bs16ep50lr5e-4optadamw-'
+            'defaulteval-trsub0--/checkpoint-best.pth ' in oc[0])
+    assert f'-trsub0-{ORIG_SAIL}/checkpoint-best.pth ' in oc[4]
+    # the sail-res variants of seed 42 were trained by the runner: their names keep alpha<type>
+    res_xf = _cmds(run_all('42', 'transfer', CHECK_CKPT='0', ONLY='sail-res'))
+    assert res_xf and all('-conv-alphascalar-' in c for c in res_xf)
