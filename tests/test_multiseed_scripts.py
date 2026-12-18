@@ -963,3 +963,18 @@ def test_lesion_resume_skips_completed_jobs_by_slurm_state(tmp_path):
     res = run_all('1952', 'lesion', slurm=True, CHECK_CKPT='0', **slurm_env(tmp_path, sacct=[done]), **wb_env())
     assert len(_names(res)) == 4 and done not in _names(res) and f'[skip] already done: {done}' in res.stderr
     assert 'warning: no wandb run' not in res.stderr  # its runs log no test_* metrics: wandb is not consulted
+
+
+def test_seed_42_runs_transfer_and_lesion_on_the_original_checkpoints():
+    xf = run_all('42', 'transfer', CHECK_CKPT='0')
+    assert xf.returncode == 0 and len(_names(xf)) == 24 and all(n.startswith('ms-orig-xf-') for n in _names(xf))
+    assert all(c.startswith('sbatch [SEED= MODE=split] ') for c in _cmds(xf))  # SEED unset: original run names
+    [base] = [c for c, n in zip(_cmds(xf), _names(xf)) if n == 'ms-orig-xf-base-AMD_all_split-OCTDL-resnet-50']
+    assert f' {MODEL_DIR}/AMD_all_split-IRB2024_v5_all-all-microsoft/resnet-50-OCT-bs32ep50lr5e-4optadamw-defaulteval-trsub0--/' in base
+    la = run_all('42', 'lesion', CHECK_CKPT='0')
+    assert [n for n in _names(la)][-1] == 'ms-orig-la-OCTDL-DME_all-sail' and len(_names(la)) == 5
+    # as run_xai_layermap_multirun_octdl_testset.sh: task OCTDL_DME, the OCTDL baselines read from RETfound_results
+    assert all(' OCTDL_DME DME_all ' in c for c in _cmds(la))
+    assert f' {MODEL_DIR}/DME_all-OCTDL-all-RETFound_mae_natureOCT-OCT-bs16ep50lr5e-4optadamw-defaulteval--/checkpoint-best.pth ' in _cmds(la)[0]
+    for stage in ('train', 'eval'):  # these would overwrite the original runs
+        assert run_all('42', stage).returncode != 0

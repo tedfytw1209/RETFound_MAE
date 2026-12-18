@@ -7,12 +7,15 @@
 #                                            # same-disease public split (as KDD_UF_transfer_public_baselines.sh / _smp.sh)
 #   bash multiseed_run_all.sh 1952 lesion    # lesion alignment: layer maps of the OCTDL-trained models of this seed on
 #                                            # the full OCTDL test split (as run_xai_layermap_multirun_octdl_testset.sh)
+#   bash multiseed_run_all.sh 42 transfer    # the same two on the original (default-seed) checkpoints: jobs ms-orig-...,
+#   bash multiseed_run_all.sh 42 lesion      # SEED unset in them; OCTDL baselines read from $MODEL_DIR (PUB_MODEL_DIR)
 #   DRY_RUN=1 bash multiseed_run_all.sh 1952 train   # print the commands, submit nothing
 # env: SEED_MODE=split|train   UF seed mode (default split); OCTDL/CellData always vary the training seed only
 #      DATASETS="..."          UF datasets (default: DME_binary AMD Glaucoma_binary ERM)
 #      PUBLIC_DATASETS="..."   OCTDL/CellData studies (default: DME_all)
 #      PUB_MODEL_DIR=DIR       where the OCTDL/CellData baseline trainings write their run dirs (they pass no --output_dir:
-#                              default ./output_dir of the directory this is run from, which is where their jobs start)
+#                              default ./output_dir of the directory this is run from, which is where their jobs start;
+#                              for seed 42 (the original run) default $MODEL_DIR, where those runs were moved)
 #      MAX_SLURM=N             never let your queue (squeue, pending + running) go above N jobs: stop and report what is left
 #      MS_TALLY=<file>         append "<seed> submitted resumed done queued not_ready left limit_hit" (for a seed loop)
 #      MS_DRY_BASE=N           DRY_RUN + MAX_SLURM: N jobs already "submitted" by earlier calls of the same dry run
@@ -66,7 +69,8 @@
 # lesion waits for the OCTDL trainings (train stage). Its jobs log no test_* metrics (wandb project RETFound_MAE_XAI_Case_Study),
 # so only SLURM decides whether one is done; the --task label carries the seed (OCTDL_DME-seed<k>), which keeps each
 # seed's heatmaps and <task>_results.csv apart under the script's output dir.
-# The original run (seed 42 in split mode) already exists, so it is refused here instead of overwriting it.
+# The original run (seed 42 in split mode) already exists, so train/eval refuse it instead of overwriting it; transfer,
+# lesion and ONLY=sail-res accept it (they read the original checkpoints; a training counts as finished from its log.txt).
 SEED=$1
 STAGE=${2:-train}
 if [ -z "$SEED" ]; then
@@ -78,8 +82,9 @@ source ./multiseed_env.sh || exit 1
 # SEED_MODE=train, where multiseed_env.sh refuses SEED=42)
 JOB_SEED=$SEED
 ORIGINAL=0
-if [ -z "$RUN_SUFFIX" ] && [ "${ONLY:-all}" = "sail-res" ] && [ "$SEED_MODE" = "split" ]; then
-    echo "[multiseed_run_all] SEED=$SEED: the original run (sail-res only; wandb not read, SLURM alone decides)" >&2
+if [ -z "$RUN_SUFFIX" ] && [ "$SEED_MODE" = "split" ] \
+        && { [ "${ONLY:-all}" = "sail-res" ] || [ "$STAGE" = "transfer" ] || [ "$STAGE" = "lesion" ]; }; then
+    echo "[multiseed_run_all] SEED=$SEED: the original run (sail-res, transfer, lesion only; wandb not read, SLURM alone decides)" >&2
     JOB_SEED=""
     ORIGINAL=1
     WANDB_CHECK=0
@@ -152,7 +157,11 @@ EVAL_PUB_XAI="hirescam gradcamv2 gradcam++"
 
 # --- public data -------------------------------------------------------------------------------------------------------
 # OCTDL/CellData baseline trainings: epochs (log.txt) and output dir (see PUB_MODEL_DIR above)
-PUB_MODEL_DIR=${PUB_MODEL_DIR:-"$PWD/output_dir"}
+if [ "$ORIGINAL" = "1" ]; then
+    PUB_MODEL_DIR=${PUB_MODEL_DIR:-"$MODEL_DIR"} # the original OCTDL runs (run_xai_layermap_multirun_octdl_testset.sh)
+else
+    PUB_MODEL_DIR=${PUB_MODEL_DIR:-"$PWD/output_dir"}
+fi
 OCTDL_EPOCHS=50
 # OCTDL SAIL (finetune_retfound_OCTDL_smp.sh, --output_dir $MODEL_DIR): the UF SMP configuration, at the OCTDL learning
 # rate of the original run in run_xai_layermap_multirun_octdl_testset.sh (bs16ep50lr1e-4)
