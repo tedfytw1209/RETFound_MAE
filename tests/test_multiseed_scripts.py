@@ -978,3 +978,35 @@ def test_seed_42_runs_transfer_and_lesion_on_the_original_checkpoints():
     assert f' {MODEL_DIR}/DME_all-OCTDL-all-RETFound_mae_natureOCT-OCT-bs16ep50lr5e-4optadamw-defaulteval--/checkpoint-best.pth ' in _cmds(la)[0]
     for stage in ('train', 'eval'):  # these would overwrite the original runs
         assert run_all('42', stage).returncode != 0
+
+
+def test_lesion_xf_maps_the_uf_models_of_this_seed_on_the_octdl_test_split(tmp_path):
+    res = run_all('1952', 'lesion-xf', CHECK_CKPT='0')
+    names, cmds = _names(res), _cmds(res)
+    models = ('base-DME_binary_all_split-OCTDL-RETFound_mae', 'base-DME_binary_all_split-OCTDL-resnet-50',
+              'base-DME_binary_all_split-OCTDL-vit-base-patch16-224',
+              'base-DME_binary_all_split-OCTDL-timm_efficientnet-b4', 'sail-DME_binary_all_split-OCTDL')
+    assert res.returncode == 0 and names == [f'ms-split-1952-lx-{m}' for m in models]
+    # same layer-map script and rows as the lesion stage, only the checkpoints (UF, this split seed) and --task differ
+    assert all(c.startswith('sbatch [SEED=1952 MODE=split] run_xai_layermap_bs_octdl_testset.sh OCTDL_DME-xfUF-s1952 DME_all ')
+               for c in cmds)
+    xfer = run_all('1952', 'transfer', CHECK_CKPT='0')
+    xf = {n.replace('-xf-', '-lx-'): c for n, c in zip(_names(xfer), _cmds(xfer))}
+    for name, cmd in zip(names, cmds):
+        ckpt = next(w for w in xf[name].split() if w.endswith('/checkpoint-best.pth'))
+        assert f' {ckpt} ' in cmd, name  # the checkpoint the transfer stage evaluates on OCTDL
+        _, _, _, script, *args = cmd.split()
+        [py] = dry_run(script, *args)
+        assert '--task OCTDL_DME-xfUF-s1952 ' in py and '--use_split test ' in py
+        assert '--data_path /orange/ruogu.fang/tienyuchang/OCTDL/DME_all.csv ' in py
+    assert cmds[3].endswith(' 380 dec weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 encoder -1 conv')
+    assert cmds[4].endswith(' 512 fuse weighted_sum 0.5 decoder_to_encoder 9 pre -2 -1 head -1 conv --seg_mask '
+                            '--smp_learnable_alpha')
+    # more OCTDL studies -> the UF models of the same disease; waits for the UF trainings; seed 42 = the original models
+    more = run_all('1952', 'lesion-xf', CHECK_CKPT='0', PUBLIC_DATASETS='DME_all AMD_all ERM_all')
+    assert len(_names(more)) == 15 and ' OCTDL_AMD-xfUF-s1952 AMD_all ' in _cmds(more)[5]
+    wait = run_all('1952', 'lesion-xf', MODEL_DIR=str(tmp_path))
+    assert not _cmds(wait) and wait.stderr.count('[skip] training not finished') == 5
+    orig = run_all('42', 'lesion-xf', CHECK_CKPT='0')
+    assert orig.returncode == 0 and len(_names(orig)) == 5 and all(n.startswith('ms-orig-lx-') for n in _names(orig))
+    assert all(' OCTDL_DME-xfUF DME_all ' in c and c.startswith('sbatch [SEED= MODE=split] ') for c in _cmds(orig))

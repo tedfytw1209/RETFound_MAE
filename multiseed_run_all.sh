@@ -7,8 +7,11 @@
 #                                            # same-disease public split (as KDD_UF_transfer_public_baselines.sh / _smp.sh)
 #   bash multiseed_run_all.sh 1952 lesion    # lesion alignment: layer maps of the OCTDL-trained models of this seed on
 #                                            # the full OCTDL test split (as run_xai_layermap_multirun_octdl_testset.sh)
+#   bash multiseed_run_all.sh 1952 lesion-xf # transfer lesion alignment: the same layer maps, of the UF models of this
+#                                            # seed applied to OCTDL (task OCTDL_DME-xfUF-s<k>; after the UF trainings)
 #   bash multiseed_run_all.sh 42 transfer    # the same two on the original (default-seed) checkpoints: jobs ms-orig-...,
 #   bash multiseed_run_all.sh 42 lesion      # SEED unset in them; OCTDL baselines read from $MODEL_DIR (PUB_MODEL_DIR)
+#   bash multiseed_run_all.sh 42 lesion-xf   # (lesion-xf: task OCTDL_DME-xfUF)
 #   DRY_RUN=1 bash multiseed_run_all.sh 1952 train   # print the commands, submit nothing
 # env: SEED_MODE=split|train   UF seed mode (default split); OCTDL/CellData always vary the training seed only
 #      DATASETS="..."          UF datasets (default: DME_binary AMD Glaucoma_binary ERM)
@@ -68,13 +71,14 @@
 # name of an in-domain OCTDL eval of the same training seed, and a heatmap cache could be read across models).
 # lesion waits for the OCTDL trainings (train stage). Its jobs log no test_* metrics (wandb project RETFound_MAE_XAI_Case_Study),
 # so only SLURM decides whether one is done; the --task label carries the seed (OCTDL_DME-seed<k>), which keeps each
-# seed's heatmaps and <task>_results.csv apart under the script's output dir.
+# seed's heatmaps and <task>_results.csv apart under the script's output dir. lesion-xf works the same way, but waits for
+# the UF trainings (as transfer) and uses --task OCTDL_<study>-xfUF<UF seed suffix>.
 # The original run (seed 42 in split mode) already exists, so train/eval refuse it instead of overwriting it; transfer,
-# lesion and ONLY=sail-res accept it (they read the original checkpoints; a training counts as finished from its log.txt).
+# lesion, lesion-xf and ONLY=sail-res accept it (they read the original checkpoints; a training counts as finished from its log.txt).
 SEED=$1
 STAGE=${2:-train}
 if [ -z "$SEED" ]; then
-    echo "usage: bash multiseed_run_all.sh <SEED> [train|eval|transfer|lesion]" >&2
+    echo "usage: bash multiseed_run_all.sh <SEED> [train|eval|transfer|lesion|lesion-xf]" >&2
     exit 1
 fi
 source ./multiseed_env.sh || exit 1
@@ -83,8 +87,9 @@ source ./multiseed_env.sh || exit 1
 JOB_SEED=$SEED
 ORIGINAL=0
 if [ -z "$RUN_SUFFIX" ] && [ "$SEED_MODE" = "split" ] \
-        && { [ "${ONLY:-all}" = "sail-res" ] || [ "$STAGE" = "transfer" ] || [ "$STAGE" = "lesion" ]; }; then
-    echo "[multiseed_run_all] SEED=$SEED: the original run (sail-res, transfer, lesion only; wandb not read, SLURM alone decides)" >&2
+        && { [ "${ONLY:-all}" = "sail-res" ] || [ "$STAGE" = "transfer" ] || [ "$STAGE" = "lesion" ] \
+            || [ "$STAGE" = "lesion-xf" ]; }; then
+    echo "[multiseed_run_all] SEED=$SEED: the original run (sail-res, transfer, lesion, lesion-xf only; wandb not read, SLURM alone decides)" >&2
     JOB_SEED=""
     ORIGINAL=1
     WANDB_CHECK=0
@@ -668,6 +673,39 @@ lesion_stage() {
     done
 }
 
+# transfer lesion alignment: the lesion stage's layer maps, but of the UF models of this seed (4 baselines + SAIL fuse,
+# as the transfer stage) applied to the full OCTDL test split of their same-disease study (xfer_targets), for the OCTDL
+# studies in PUBLIC_DATASETS. --task OCTDL_<study>-xfUF<UF seed suffix>, so the maps never mix with the lesion stage's
+# OCTDL-trained ones (OCTDL_<study>[-seed<k>]) in the shared output dir.
+lesion_xf_stage() {
+    local B MODEL FT SIZE T STUDY LABEL CKPT
+    want all || return 0
+    for D in $DATASETS; do
+        for T in $(xfer_targets $D); do
+            [ "${T%%:*}" = "OCTDL" ] || continue
+            STUDY=${T#*:}
+            case " $PUBLIC_DATASETS " in *" $STUDY "*) ;; *) continue ;; esac
+            LABEL="OCTDL_${STUDY%_all}-xfUF${RUN_SUFFIX}"
+            for B in "${BASELINES[@]}"; do
+                read -r MODEL FT SIZE <<< "$B"
+                BASE_DIR="$MODEL_DIR/$(base_run $D $FT)"
+                CKPT="$BASE_DIR/checkpoint-best.pth"
+                train_finished "ms-$TAG-tr-base-$D-$MODEL" "$BASE_DIR" $BASELINE_EPOCHS $WB_P_TRAIN "$(base_run $D $FT)/" || continue
+                have_ckpt "$CKPT" || continue
+                submit "ms-$TAG-lx-base-$D-OCTDL-$MODEL" run_xai_layermap_bs_octdl_testset.sh "$LABEL" $STUDY $MODEL $FT \
+                    "$CKPT" $SIZE dec weighted_sum 0.5 decoder_to_encoder 0 pre -1 -1 encoder -1 conv
+            done
+            SMP_DIR="$MODEL_DIR/$(smp_run $D)${RUN_SUFFIX}"
+            CKPT="$SMP_DIR/checkpoint-best.pth"
+            train_finished "ms-$TAG-tr-sail-$D" "$SMP_DIR" $SMP_EPOCHS $WB_P_SMP "$(smp_run $D)${RUN_SUFFIX}/" || continue
+            have_ckpt "$CKPT" || continue
+            submit "ms-$TAG-lx-sail-$D-OCTDL" run_xai_layermap_bs_octdl_testset.sh "$LABEL" $STUDY SMP $SEG_CKPT \
+                "$CKPT" 512 $SMP_MODE $SMP_FUSE $SMP_ALPHA $SMP_SIZE_MATCH $SMP_FUSION_DIM $SMP_ALIGN \
+                $SMP_ENC_IDX $SMP_DEC_IDX $SMP_TARGET $SMP_SELECT $SMP_CLASSIFIER $SMP_ADD1 $SMP_ADD2
+        done
+    done
+}
+
 # --- sail-res: SAIL fusion-resolution ablation (ONLY=sail-res) -------------------------------------------------------
 # The SAIL jobs above with enc_idx / dec_idx / size_match of each RES_VARIANTS entry; job names carry -res-<tag>-.
 res_pub_studies() { case "$1" in OCTDL) echo "$RES_OCTDL_STUDIES" ;; Celldata) echo "$RES_CELLDATA_STUDIES" ;; esac; }
@@ -792,7 +830,8 @@ case "$STAGE" in
     eval) eval_stage ;;
     transfer) transfer_stage ;;
     lesion) lesion_stage ;;
-    *) echo "unknown stage '$STAGE' (train|eval|transfer|lesion)" >&2; exit 1 ;;
+    lesion-xf) lesion_xf_stage ;;
+    *) echo "unknown stage '$STAGE' (train|eval|transfer|lesion|lesion-xf)" >&2; exit 1 ;;
 esac
 fi
 SUMMARY="$SUBMITTED submitted$([ "$DRY_RUN" = "1" ] && echo ' (dry run)') ($RESUMED of them rerun after a failed/cancelled/incomplete attempt), $SKIP_DONE already done, $SKIP_QUEUED already queued/running, $SKIPPED not ready"

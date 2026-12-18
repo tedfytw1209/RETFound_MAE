@@ -74,6 +74,7 @@ XAI_METHODS="gradcamv2 hirescam gradcam++"
 
 ## Related work using run_xai_layermap_multirun_octdl_testset.sh
 ## Multi-seed (one sbatch of this script per model and seed): bash multiseed_run_all.sh <SEED> lesion
+## UF-trained models of a seed on the same OCTDL test split (task OCTDL_DME-xfUF...): bash multiseed_run_all.sh <SEED> lesion-xf
 
 # ============================================================================
 # Run XAI for base models on the full test split (DME_finetuned)
