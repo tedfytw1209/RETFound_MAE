@@ -5,8 +5,8 @@
 #   r2-16 / r2-8   enc -1 / dec -1 (layer4, 16x16): decoder_to_encoder (16x16) / pool8 (8x8)
 # Each stage covers every dataset: UF (DME_binary AMD Glaucoma_binary ERM), OCTDL (DME AMD ERM), CellData (DME).
 #   train      UF + OCTDL + CellData trainings of every variant
-#   eval       XAI eval of each finished training, one Slurm job per method (RES_XAI, default gradcamv2 hirescam
-#              gradcam++ rise): UF test split, OCTDL / CellData in-domain
+#   eval       XAI eval of each finished training, one Slurm job per method (RES_XAI, default gradcamv2 (= Grad-CAM)
+#              hirescam gradcam++; RES_XAI="gradcamv2 hirescam gradcam++ rise" adds rise): UF test split, OCTDL / CellData in-domain
 #   transfer   the UF checkpoints XAI-evaluated on the same-disease public split (DME -> OCTDL + CellData, AMD, ERM -> OCTDL),
 #              one Slurm job per method as in eval
 #   lesion     layer maps of the OCTDL DME models on the full OCTDL test split

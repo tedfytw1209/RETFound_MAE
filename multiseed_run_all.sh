@@ -41,7 +41,7 @@
 #                              original run (SEED unset in the jobs; wandb is not read for it, SLURM alone decides).
 #      RES_VARIANTS="..."      ablation variants, "<tag>:<enc_idx>:<dec_idx>:<size_match>" (default: the four below)
 #      RES_XAI="..."           XAI methods of the sail-res eval and transfer, one Slurm job per method and checkpoint
-#                              (default "gradcamv2 hirescam gradcam++ rise"; gradcamv2 is the Grad-CAM that runs on SMP
+#                              (default "gradcamv2 hirescam gradcam++"; add rise to run it too. gradcamv2 is the Grad-CAM that runs on SMP
 #                              models: --xai gradcam (baselines/GradCAM.py) has no SMP target layer)
 #      RES_OCTDL_STUDIES / RES_CELLDATA_STUDIES   public studies of the ablation (default as KDD_rise_eval_<PUB>.sh:
 #                              "DME_all AMD_all ERM_all" / "DME_all")
@@ -152,7 +152,7 @@ SMP_TARGET="head"; SMP_SELECT="-1"; SMP_STEP_PIXELS="1024" # XAI eval only
 RES_VARIANTS=${RES_VARIANTS:-"r1-16:-2:-1:pool16 r1-8:-2:-1:pool8 r2-16:-1:-1:decoder_to_encoder r2-8:-1:-1:pool8"}
 RES_OCTDL_STUDIES=${RES_OCTDL_STUDIES:-"DME_all AMD_all ERM_all"}
 RES_CELLDATA_STUDIES=${RES_CELLDATA_STUDIES:-"DME_all"}
-RES_XAI=${RES_XAI:-"gradcamv2 hirescam gradcam++ rise"}
+RES_XAI=${RES_XAI:-"gradcamv2 hirescam gradcam++"}
 
 # sail-enc: SMP in enc mode, as in KDD_rise_enceval.sh (its RESUME dir carries no extra train flags, and its eval passes none)
 SAIL_ENC_MODE="enc"; SAIL_ENC_FUSE="weighted_sum"; SAIL_ENC_ALPHA="0.5"; SAIL_ENC_SIZE_MATCH="decoder_to_encoder"
